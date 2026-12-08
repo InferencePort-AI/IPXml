@@ -42,6 +42,11 @@ struct Args {
     batch_size: usize,
     #[arg(long, default_value_t=3)]
     batch_wait_ms: u64,
+    /// Experimental continuous decoder batching for explicitly opted-in CPU recipes.
+    #[arg(long, default_value_t=1)]
+    continuous_batch_size: usize,
+    #[arg(long, default_value_t=256*1024*1024)]
+    continuous_state_bytes: usize,
 }
 
 enum Worker { Legacy(PipelineRunner), Recipe(RecipeRunner) }
@@ -57,6 +62,7 @@ struct Deployment {
     started: Instant,
     batch: Mutex<Option<tokio::sync::mpsc::Sender<BatchJob>>>,
     batch_bytes: Arc<Semaphore>,
+    continuous: bool,
 }
 
 fn error(status: StatusCode, code: &str, message: &str) -> Response {
@@ -89,6 +95,7 @@ async fn metadata(State(state): State<Arc<Deployment>>, headers: HeaderMap) -> R
         Definition::Recipe(recipe) => json!({"name":recipe.name,"recipe_version":recipe.recipe_version,"advanced":recipe.advanced,"inputs":recipe.inputs,"outputs":recipe.outputs}),
     };
     metadata["api_version"] = json!("1");
+    metadata["continuous_batching"] = json!(state.continuous);
     metadata["models"] = state.signatures.clone();
     metadata["workers"] = json!(state.workers);
     metadata["available_workers"] = json!(state.permits.available_permits());
@@ -142,6 +149,69 @@ async fn batch_loop(state:Arc<Deployment>,mut rx:tokio::sync::mpsc::Receiver<Bat
             }
         }).await;
         if result.is_err(){recovery.permits.close();}
+    }
+}
+
+// Admit new requests between decode iterations. Round-robin compatible groups
+// share a graph invocation; completed/cancelled sequences immediately leave.
+fn continuous_loop(mut decoder:ipxml_engine::recipe::continuous::Decoder,
+    mut rx:tokio::sync::mpsc::Receiver<BatchJob>,size:usize,wait_ms:u64,limit:usize){
+    use ipxml_engine::recipe::continuous::Sequence;
+    struct Active{seq:Sequence,job:BatchJob}
+    let mut active=Vec::<Active>::new();
+    let capacity=size*2;
+    let admit=|job:BatchJob,active:&mut Vec<Active>,decoder:&ipxml_engine::recipe::continuous::Decoder|{
+        if job.reply.is_closed(){return Ok::<(),anyhow::Error>(());}
+        match decoder.start(&job.input,rand::random()){
+            Ok(seq)=>{
+                let total=active.iter().try_fold(seq.bytes()?,|a,s|a.checked_add(s.seq.bytes()?).context("Active cache overflow"));
+                if total.is_ok_and(|bytes|bytes<=limit){active.push(Active{seq,job});}
+                else{let _=job.reply.send(Err(StatusCode::SERVICE_UNAVAILABLE));}
+            }
+            Err(_)=>{let _=job.reply.send(Err(StatusCode::BAD_REQUEST));}
+        }
+        Ok::<(),anyhow::Error>(())
+    };
+    loop{
+        // Remove dead requests before admitting new ones.
+        let mut retained=Vec::new();
+        for a in active.drain(..){
+            if a.job.reply.is_closed(){continue;}
+            if a.seq.expired(){let _=a.job.reply.send(Err(StatusCode::GATEWAY_TIMEOUT));}
+            else{retained.push(a);}
+        }
+        active=retained;
+        if active.is_empty(){
+            let Some(job)=rx.blocking_recv()else{break;};
+            let _=admit(job,&mut active,&decoder);
+            if wait_ms>0{std::thread::sleep(std::time::Duration::from_millis(wait_ms));}
+        }
+        while active.len()<capacity{
+            match rx.try_recv(){Ok(job)=>{let _=admit(job,&mut active,&decoder);},Err(_)=>break}
+        }
+        if active.is_empty(){continue;}
+        let key=active[0].seq.signature();
+        let mut group=Vec::new();let mut rest=Vec::new();
+        for a in active.drain(..){
+            if group.len()<size&&a.seq.signature()==key{group.push(a);}else{rest.push(a);}
+        }
+        active=rest;
+        let result=decoder.step(&mut group.iter_mut().map(|a|&mut a.seq).collect::<Vec<_>>());
+        if result.is_err(){
+            for a in group{let _=a.job.reply.send(Err(StatusCode::UNPROCESSABLE_ENTITY));}
+            continue;
+        }
+        let bytes=active.iter().chain(group.iter()).try_fold(0usize,|a,s|a.checked_add(s.seq.bytes()?).context("Active cache overflow"));
+        if !bytes.is_ok_and(|b|b<=limit){
+            for a in group{let _=a.job.reply.send(Err(StatusCode::SERVICE_UNAVAILABLE));}
+            continue;
+        }
+        for a in group{
+            if a.job.reply.is_closed(){continue;}
+            if a.seq.finished(){
+                let _=a.job.reply.send(decoder.finish(a.seq).map_err(|_|StatusCode::INTERNAL_SERVER_ERROR));
+            }else{active.push(a);}
+        }
     }
 }
 
@@ -234,6 +304,7 @@ impl Drop for StreamReceiver {
 
 async fn stream_recipe(State(state): State<Arc<Deployment>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     if !authorized(&headers,&state.api_key) { return error(StatusCode::UNAUTHORIZED,"unauthorized","Valid deployment bearer token required"); }
+    if state.continuous {return error(StatusCode::BAD_REQUEST,"unsupported","Continuous decoder mode returns final outputs only");}
     if !matches!(&state.definition,Definition::Recipe(_)) { return error(StatusCode::BAD_REQUEST,"unsupported","Streaming requires a typed recipe"); }
     let input: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
@@ -317,6 +388,13 @@ async fn main() -> Result<()> {
     };
     if !(1..=32).contains(&args.batch_size) || args.batch_wait_ms>50 {bail!("Batch size 1..=32, wait 0..=50ms");}
     if args.batch_size>1 && !matches!(&definition,Definition::Recipe(recipe) if recipe.batchable) {bail!("Batching requires batchable recipe");}
+    if !(1..=16).contains(&args.continuous_batch_size) || !(1..=2*1024*1024*1024usize).contains(&args.continuous_state_bytes){bail!("Invalid continuous limits");}
+    if args.continuous_batch_size>1 && (args.batch_size>1 || args.workers!=1 || !matches!(&definition,Definition::Recipe(r) if r.continuous_batchable)){bail!("Continuous mode requires one worker, batch-size 1, and continuous_batchable recipe");}
+    let mut pool=pool;
+    let decoder=if args.continuous_batch_size>1 {
+        let Some(Worker::Recipe(runner))=pool.pop() else{bail!("Missing recipe worker")};
+        Some(ipxml_engine::recipe::continuous::Decoder::new(runner)?)
+    }else{None};
     let state = Arc::new(Deployment {
         definition,
         signatures,
@@ -327,8 +405,15 @@ async fn main() -> Result<()> {
         started,
         batch:Mutex::new(None),
         batch_bytes:Arc::new(Semaphore::new(64*1024*1024)),
+        continuous:decoder.is_some(),
     });
-    if args.batch_size>1 {
+    if let Some(decoder)=decoder{
+        let (tx,rx)=tokio::sync::mpsc::channel(args.continuous_batch_size*2);
+        *state.batch.lock().map_err(|_|anyhow::anyhow!("Continuous init failed"))?=Some(tx);
+        let state2=state.clone();let size=args.continuous_batch_size;let wait=args.batch_wait_ms;let limit=args.continuous_state_bytes;
+        let job=tokio::task::spawn_blocking(move||continuous_loop(decoder,rx,size,wait,limit));
+        tokio::spawn(async move{let _=job.await;state2.permits.close();});
+    }else if args.batch_size>1 {
         let (tx,rx)=tokio::sync::mpsc::channel(args.batch_size*2);
         *state.batch.lock().map_err(|_|anyhow::anyhow!("Batch init failed"))?=Some(tx);
         tokio::spawn(batch_loop(state.clone(),rx,args.batch_size,args.batch_wait_ms));

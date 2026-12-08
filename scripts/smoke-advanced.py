@@ -34,3 +34,27 @@ try:
 finally:
     server.terminate();server.wait(timeout=10)
 print("Cached decoding, native parallel graphs, scalar fusion and real dynamic batching passed")
+
+base="http://127.0.0.1:8084"
+server=subprocess.Popen(["target/debug/ipxml-serve","--recipe",str(examples/"continuous.yaml"),"--artifact-root",str(root),"--bind","127.0.0.1:8084","--continuous-batch-size","4","--batch-wait-ms","50"])
+try:
+    for _ in range(60):
+        try:
+            with urllib.request.urlopen(base+"/health/ready",timeout=1) as r:
+                if r.status==200:break
+        except OSError:pass
+        time.sleep(.2)
+    else:raise RuntimeError("Continuous server not ready")
+    barrier=threading.Barrier(4)
+    def decode(i):
+        barrier.wait()
+        req=urllib.request.Request(base+"/v1/predict",data=json.dumps({"initial":[1],"cache":[i]}).encode(),headers={"Authorization":"Bearer "+os.environ["IPXML_API_KEY"],"Content-Type":"application/json"})
+        with urllib.request.urlopen(req,timeout=10) as r:return json.load(r)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        rows=list(pool.map(decode,range(4)))
+    assert [r["outputs"]["tokens"]["data"] for r in rows]==[[1,1,1,2],[1,1,2],[1,2],[2]],rows
+    assert max(max(r["timing"]["decode_batch_sizes"]) for r in rows)>1,rows
+    assert any(len(set(r["timing"]["decode_batch_sizes"]))>1 for r in rows),rows
+finally:
+    server.terminate();server.wait(timeout=10)
+print("Continuous recurrent decoding, independent cache rows and shrinking active batches passed")

@@ -9,6 +9,8 @@ use ipxcs_core::{Tensor as CoreTensor, apply_ops};
 use ipxml_schema::OpSpec;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
+pub mod continuous;
+
 const MAX_VALUES: usize = 256;
 const DEFAULT_HOST_BYTES: usize = 256 * 1024 * 1024;
 const MAX_BYTES: usize = if usize::BITS >= 64 { (8u64 * 1024 * 1024 * 1024) as usize } else { 1024 * 1024 * 1024 };
@@ -36,6 +38,9 @@ pub struct Recipe {
     /// Explicit opt-in for stateless single-graph automatic batching.
     #[serde(default)]
     pub batchable: bool,
+    /// Opt-in shape-compatible continuous autoregressive batching.
+    #[serde(default)]
+    pub continuous_batchable: bool,
     /// Fuse consecutive scalar elementwise operations without reordering arithmetic.
     #[serde(default)]
     pub fuse_elementwise: bool,
@@ -416,6 +421,7 @@ impl Recipe {
         validate_steps(&self.pipeline, self, 0, &mut n)?;
         super::plan::compile(self)?;
         if self.batchable { super::batch::validate(self)?; }
+        if self.continuous_batchable { continuous::validate(self)?; }
         ensure!(self.advanced||!self.fuse_elementwise,"Elementwise fusion requires advanced mode");
         Ok(())
     }
