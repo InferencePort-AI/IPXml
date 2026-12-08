@@ -9,7 +9,7 @@ struct Config {
     model:String,token_input:String,initial_token:String,logits:String,
     cache:BTreeMap<String,CacheBinding>, inputs:BTreeMap<String,String>,
     attention:Option<AttentionBinding>,position:Option<PositionBinding>,
-    max_new_tokens:usize,eos:Vec<i64>,output:String,
+    max_new_tokens:usize,eos:Vec<i64>,
     temperature:f32,top_k:Option<usize>,top_p:Option<f32>,
 }
 fn config(r:&Recipe)->Result<Config>{
@@ -25,7 +25,7 @@ fn config(r:&Recipe)->Result<Config>{
     if let Some(p)=position{sources.push(&p.start);}
     ensure!(sources.iter().all(|s|r.inputs.contains_key(*s)),"Initial decoder/cache values must be declared recipe inputs");
     ensure!(r.inputs.values().all(|i|!matches!(i.dtype,DType::String|DType::Bytes|DType::Messages)),"Continuous inputs must be numeric");
-    Ok(Config{model:model.clone(),token_input:token_input.clone(),initial_token:initial_token.clone(),logits:logits.clone(),cache:cache.clone(),inputs:inputs.clone(),attention:attention.clone(),position:position.clone(),max_new_tokens:*max_new_tokens,eos:eos.clone(),output:output.clone(),temperature:*temperature,top_k:*top_k,top_p:*top_p})
+    Ok(Config{model:model.clone(),token_input:token_input.clone(),initial_token:initial_token.clone(),logits:logits.clone(),cache:cache.clone(),inputs:inputs.clone(),attention:attention.clone(),position:position.clone(),max_new_tokens:*max_new_tokens,eos:eos.clone(),temperature:*temperature,top_k:*top_k,top_p:*top_p})
 }
 pub(super) fn validate(r:&Recipe)->Result<()>{config(r).map(|_|())}
 

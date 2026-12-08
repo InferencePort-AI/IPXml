@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: ['product/ipxml-developer-preview']
-    paths: ['.github/workflows/runtime-image.yml']
+    paths: ['.github/workflows/runtime-image.yml', 'deploy/Dockerfile']
 permissions:
   contents: read
 jobs:
