@@ -76,3 +76,29 @@ Optional repository metadata records a Hugging Face org/name, immutable 40-chara
 ## Examples
 
 The examples/recipes directory contains a typed recurrent graph, tokenizer pipeline and half-precision graph. These are generated deterministic test fixtures, not benchmarks or compatibility claims for arbitrary HF models.
+
+## Host-side artifact staging
+
+```sh
+ipxml-recipe stage --recipe recipe.yaml --artifact-root /models/new-snapshot --max-bytes 21474836480
+```
+
+The host command downloads only declared public Hugging Face files at the pinned revision, streams to disk with a total byte ceiling, and never overwrites an existing directory. Optional repository.sha256 entries verify individual files at staging and loading. For example:
+
+```yaml
+repository:
+  id: organization/model
+  revision: 0123456789abcdef0123456789abcdef01234567
+  files: [onnx/model.onnx, onnx/model.onnx_data, tokenizer.json]
+  sha256: {}
+```
+
+Use real revision and digest values. Pinning alone is not independent integrity verification. Stage outside the inference worker in a restricted egress environment; private/gated downloads are not implemented. Run the result read-only inside a tenant-isolated container. HTTPS redirects are supported for artifact CDNs; the host must enforce network egress policy.
+
+## Advanced tensor primitives
+
+- alias/copy: bind another variable to the same immutable native ONNX value without a host transfer; drop removes a reference. Memory accounting is intentionally conservative and counts aliases separately.
+- fill: construct float32/int64/int32/bool constants without a JSON array.
+- shape_of: emit native int64 shape dimensions.
+- slice: select axis ranges for float32/int64/float16/bfloat16.
+- binary: explicitly named float32 broadcast arithmetic (add/sub/mul/div/min/max).

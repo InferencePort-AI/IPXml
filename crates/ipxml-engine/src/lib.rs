@@ -9,3 +9,5 @@ pub use ipxml_ui_core::{InputValue, OutputValue};
 
 pub mod recipe;
 mod wordpiece;
+
+pub mod artifacts;
