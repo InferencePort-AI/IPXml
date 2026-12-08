@@ -1,0 +1,43 @@
+name: Exact typed recurrent pipeline
+recipe_version: 1
+advanced: true
+models:
+  increment:
+    path: increment.onnx
+    execution:
+      deterministic: true
+      optimization: basic
+      intra_threads: 1
+      memory_pattern: false
+inputs:
+  initial: {type: int64, shape: [1, 1]}
+pipeline:
+  - op: copy
+    source: initial
+    output: state
+  - op: constant
+    output: step
+    dtype: int64
+    shape: [1, 1]
+    value: [1]
+  - op: repeat
+    count: 6
+    until: {source: state, equals: 9007199254740995}
+    steps:
+      - op: infer
+        model: increment
+        inputs: {x: state, step: step}
+        outputs: {next: state}
+  - op: if
+    condition: {source: state, equals: 9007199254740995}
+    then:
+      - op: constant
+        output: reached
+        dtype: bool
+        value: true
+    otherwise:
+      - op: constant
+        output: reached
+        dtype: bool
+        value: false
+outputs: {result: state, reached: reached}

@@ -5,19 +5,23 @@ use axum::{Router, extract::{DefaultBodyLimit, State}, http::{HeaderMap, StatusC
 use clap::Parser;
 use ipxml_engine::{PipelineRunner, load_bundle, load_project, parse_inputs, json_outputs};
 use ipxml_schema::IpxmlApp;
+use ipxml_engine::recipe::{Recipe, RecipeRunner, read_recipe};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
 #[derive(Parser)]
 #[command(name = "ipxml-serve", about = "Serve a trusted IPXml deployment using persistent ONNX sessions")]
 struct Args {
-    #[arg(long, conflicts_with = "manifest", required_unless_present = "manifest")]
+    #[arg(long, conflicts_with_all = ["manifest", "recipe"], required_unless_present_any = ["manifest", "recipe"])]
     bundle: Option<PathBuf>,
     /// YAML manifest; model files remain on disk for external-data support.
-    #[arg(long, conflicts_with = "bundle")]
+    #[arg(long, conflicts_with_all = ["bundle", "recipe"])]
     manifest: Option<PathBuf>,
+    /// Versioned typed inference recipe.
+    #[arg(long, conflicts_with_all = ["bundle", "manifest"])]
+    recipe: Option<PathBuf>,
     /// Root of a staged repository, if separate from the manifest.
-    #[arg(long, requires = "manifest")]
+    #[arg(long, conflicts_with = "bundle")]
     artifact_root: Option<PathBuf>,
     #[arg(long, default_value = "127.0.0.1:8080")]
     bind: SocketAddr,
@@ -29,11 +33,13 @@ struct Args {
     max_body_bytes: usize,
 }
 
+enum Worker { Legacy(PipelineRunner), Recipe(RecipeRunner) }
+enum Definition { Legacy { app: IpxmlApp, labels: HashMap<String, Vec<String>> }, Recipe(Recipe) }
+
 struct Deployment {
-    app: IpxmlApp,
-    labels: HashMap<String, Vec<String>>,
+    definition: Definition,
     signatures: Value,
-    pool: Mutex<Vec<PipelineRunner>>,
+    pool: Mutex<Vec<Worker>>,
     permits: Arc<Semaphore>,
     workers: usize,
     api_key: String,
@@ -65,17 +71,16 @@ async fn metadata(State(state): State<Arc<Deployment>>, headers: HeaderMap) -> R
     if !authorized(&headers, &state.api_key) {
         return error(StatusCode::UNAUTHORIZED, "unauthorized", "Valid deployment bearer token required");
     }
-    Json(json!({
-        "api_version": "1",
-        "name": state.app.name,
-        "version": state.app.version,
-        "inputs": state.app.inputs,
-        "outputs": state.app.outputs,
-        "models": state.signatures,
-        "workers": state.workers,
-        "available_workers": state.permits.available_permits(),
-        "uptime_seconds": state.started.elapsed().as_secs()
-    })).into_response()
+    let mut metadata = match &state.definition {
+        Definition::Legacy { app, .. } => json!({"name":app.name,"version":app.version,"inputs":app.inputs,"outputs":app.outputs}),
+        Definition::Recipe(recipe) => json!({"name":recipe.name,"recipe_version":recipe.recipe_version,"advanced":recipe.advanced,"inputs":recipe.inputs,"outputs":recipe.outputs}),
+    };
+    metadata["api_version"] = json!("1");
+    metadata["models"] = state.signatures.clone();
+    metadata["workers"] = json!(state.workers);
+    metadata["available_workers"] = json!(state.permits.available_permits());
+    metadata["uptime_seconds"] = json!(state.started.elapsed().as_secs());
+    Json(metadata).into_response()
 }
 
 async fn predict(State(state): State<Arc<Deployment>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
@@ -99,10 +104,6 @@ async fn predict(State(state): State<Arc<Deployment>>, headers: HeaderMap, body:
             Ok(raw) => raw,
             Err(_) => return error(StatusCode::BAD_REQUEST, "invalid_input", "Request must be UTF-8 JSON"),
         };
-        let inputs = match parse_inputs(&state.app, raw) {
-            Ok(inputs) => inputs,
-            Err(_) => return error(StatusCode::BAD_REQUEST, "invalid_input", "Input does not match deployment schema"),
-        };
         let mut runner = match state.pool.lock() {
             Ok(mut pool) => match pool.pop() {
                 Some(runner) => runner,
@@ -111,24 +112,31 @@ async fn predict(State(state): State<Arc<Deployment>>, headers: HeaderMap, body:
             Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "not_ready", "Worker pool unavailable"),
         };
 
-        let report = runner.run_profiled(&state.app, &inputs, &state.labels);
-        if let Ok(mut pool) = state.pool.lock() { pool.push(runner); }
-        else { state.permits.close(); }
-
-        match report {
-            Ok(report) => match json_outputs(report.outputs) {
-                Ok(outputs) => Json(json!({
-                    "outputs": outputs,
-                    "timing": {
-                        "total_ms": report.total_ms,
-                        "request_ms": request_start.elapsed().as_secs_f64() * 1000.0,
-                        "postprocess_ms": report.postprocess_ms,
-                        "stages": report.stages
-                    }
-                })).into_response(),
-                Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "output_error", "Model output could not be serialized"),
+        let result = match (&mut runner, &state.definition) {
+            (Worker::Legacy(runner), Definition::Legacy { app, labels }) => {
+                match parse_inputs(app, raw) {
+                    Ok(inputs) => match runner.run_profiled(app, &inputs, labels) {
+                        Ok(report) => json_outputs(report.outputs).map(|outputs| json!({"outputs": outputs, "timing": {
+                            "total_ms":report.total_ms,"postprocess_ms":report.postprocess_ms,"stages":report.stages
+                        }})).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR),
+                        Err(_) => Err(StatusCode::UNPROCESSABLE_ENTITY),
+                    },
+                    Err(_) => Err(StatusCode::BAD_REQUEST),
+                }
+            }
+            (Worker::Recipe(runner), Definition::Recipe(_)) => match serde_json::from_str::<Value>(raw) {
+                Ok(input) => runner.predict(&input, rand::random()).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY),
+                Err(_) => Err(StatusCode::BAD_REQUEST),
             },
-            Err(_) => error(StatusCode::UNPROCESSABLE_ENTITY, "inference_failed", "Model rejected the supplied inputs or execution failed"),
+            _ => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        };
+        if let Ok(mut pool) = state.pool.lock() { pool.push(runner); } else { state.permits.close(); }
+        match result {
+            Ok(mut value) => {
+                value["timing"]["request_ms"] = json!(request_start.elapsed().as_secs_f64()*1000.0);
+                Json(value).into_response()
+            }
+            Err(code) => error(code, "prediction_failed", "Input validation or inference failed"),
         }
     }).await;
 
@@ -155,22 +163,29 @@ async fn main() -> Result<()> {
         bail!("IPXML_API_KEY must contain at least 32 printable non-space ASCII characters");
     }
     let started = Instant::now();
-    let mut definition = match (&args.bundle, &args.manifest) {
-        (Some(bundle), None) => load_bundle(bundle)?,
-        (None, Some(manifest)) => load_project(manifest, args.artifact_root.as_deref())?,
-        _ => bail!("Specify one bundle or manifest"),
+    let (definition, signatures, pool) = if let Some(recipe_path) = &args.recipe {
+        let recipe = read_recipe(recipe_path)?;
+        let root = args.artifact_root.as_deref().unwrap_or_else(|| recipe_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new(".")));
+        let first = RecipeRunner::new(recipe.clone(), root, args.threads)?;
+        let signatures = first.signatures();
+        let mut pool = vec![Worker::Recipe(first)];
+        for _ in 1..args.workers { pool.push(Worker::Recipe(RecipeRunner::new(recipe.clone(), root, args.threads)?)); }
+        (Definition::Recipe(recipe), signatures, pool)
+    } else {
+        let mut definition = match (&args.bundle, &args.manifest) {
+            (Some(bundle), None) => load_bundle(bundle)?,
+            (None, Some(manifest)) => load_project(manifest, args.artifact_root.as_deref())?,
+            _ => bail!("Specify one bundle, manifest or recipe"),
+        };
+        let mut first = PipelineRunner::from_entries(&definition.models, Some(args.threads))?;
+        first.complete_manifest(&mut definition.app)?;
+        let signatures = first.signatures();
+        let mut pool = vec![Worker::Legacy(first)];
+        for _ in 1..args.workers { pool.push(Worker::Legacy(PipelineRunner::from_entries(&definition.models, Some(args.threads))?)); }
+        (Definition::Legacy { app: definition.app, labels: definition.labels }, signatures, pool)
     };
-    let mut pool = Vec::with_capacity(args.workers);
-    let first = PipelineRunner::from_entries(&definition.models, Some(args.threads))?;
-    first.complete_manifest(&mut definition.app)?;
-    let signatures = first.signatures();
-    pool.push(first);
-    for _ in 1..args.workers {
-        pool.push(PipelineRunner::from_entries(&definition.models, Some(args.threads))?);
-    }
     let state = Arc::new(Deployment {
-        app: definition.app,
-        labels: definition.labels,
+        definition,
         signatures,
         pool: Mutex::new(pool),
         permits: Arc::new(Semaphore::new(args.workers)),

@@ -1,0 +1,23 @@
+name: WordPiece typed graph
+recipe_version: 1
+models:
+  encoder: {path: tokens.onnx}
+inputs:
+  text: {type: string}
+pipeline:
+  - op: tokenize
+    source: text
+    tokenizer: tokenizer.json
+    output: input_ids
+    mask: attention
+    max_length: 6
+    pad_to_max: true
+  - op: infer
+    model: encoder
+    inputs: {tokens: input_ids}
+    outputs: {ids: encoded}
+  - op: decode
+    source: encoded
+    tokenizer: tokenizer.json
+    output: decoded
+outputs: {ids: encoded, attention_mask: attention, text: decoded}

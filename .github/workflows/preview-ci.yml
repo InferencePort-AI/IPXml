@@ -97,3 +97,12 @@ jobs:
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true; cat "$RUNNER_TEMP/partitioned.log"' EXIT
           python3 scripts/smoke-partitioned.py http://127.0.0.1:8081
+
+      - name: Typed recipe interpreter smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p ipxml-engine --bin ipxml-recipe
+          python3 examples/recipes/generate.py "$RUNNER_TEMP/recipes"
+          cp examples/recipes/tokenizer.json "$RUNNER_TEMP/recipes/"
+          python3 scripts/smoke-recipes.py "$RUNNER_TEMP/recipes"

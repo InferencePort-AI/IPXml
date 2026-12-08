@@ -1,0 +1,12 @@
+name: Native half precision
+recipe_version: 1
+models:
+  identity: {path: half.onnx}
+inputs:
+  data: {type: float16, shape: [1, 2]}
+pipeline:
+  - op: infer
+    model: identity
+    inputs: {x: data}
+    outputs: {y: output}
+outputs: {result: output}

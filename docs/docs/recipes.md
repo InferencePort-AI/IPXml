@@ -1,0 +1,78 @@
+---
+id: recipes
+title: Typed inference recipes
+---
+
+The opt-in recipe_version: 1 format runs named, typed values through an explicit sequence of native operations. Existing app.ipxml manifests continue to work unchanged. Start with simple input, model, infer and output mappings; advanced: true enables loops, branches and low-level controls.
+
+## Run
+
+```sh
+cargo build --locked --release -p ipxml-engine --features server --bins
+ipxml-recipe check --recipe recipe.yaml --artifact-root /models/snapshot
+ipxml-recipe predict --recipe recipe.yaml --artifact-root /models/snapshot --input input.json
+ipxml-serve --recipe recipe.yaml --artifact-root /models/snapshot --threads 4
+```
+
+The authenticated server accepts the same JSON object as the CLI. The host injects IPXML_API_KEY. Each request receives fresh state, and each worker has its own warm sessions.
+
+## Minimal recipe
+
+```yaml
+name: identity
+recipe_version: 1
+models:
+  encoder: {path: model.onnx}
+inputs:
+  tokens: {type: int64, shape: [1, 3]}
+pipeline:
+  - op: infer
+    model: encoder
+    inputs: {input_ids: tokens}
+    outputs: {last_hidden_state: embedding}
+outputs: {embedding: embedding}
+```
+
+Graph input/output names must match the real ONNX signature. For dynamic dimensions, declare 0 in the input shape and provide an explicit JSON tensor object with concrete shape and data. Numeric tensor types include float32, float64, float16, bfloat16, int64, int32, int8, uint8 and bool. String values are request-local text, not native ONNX string tensors. ONNX outputs passed directly into another graph remain native ORT values; transforms and final serialization may copy them to CPU.
+
+## Operations
+
+- infer: named graph input and output mapping. Values can be overwritten to carry request-local recurrent state.
+- constant, copy: construct and duplicate typed values.
+- tokenize, decode: currently a deliberately restricted WordPiece tokenizer.json subset, not general Transformers compatibility. Unsupported configurations and non-ASCII alphanumeric input fail explicitly.
+- transform: supported native float32 operations; scripting, resize/crop and matrix multiplication are excluded from this recipe format for now.
+- masked_mean: attention-mask mean pooling over [batch, tokens, hidden] with int64 binary mask.
+- advanced only: cast, reshape, concat (float32/int64), drop, sample, repeat, if. Sample selects from the final vocabulary lane; temperature 0 is greedy. Sampling uses request-local RNG; CLI supports a seed. Repeat is bounded, with optional equality stop condition on one int64 value.
+
+## Advanced session controls
+
+```yaml
+advanced: true
+models:
+  encoder:
+    path: encoder.onnx
+    execution:
+      intra_threads: 4
+      inter_threads: 2
+      parallel: true
+      deterministic: true
+      memory_pattern: false
+      optimization: extended
+      intra_spinning: false
+      inter_spinning: false
+      dimensions: {batch: 1}
+limits:
+  steps: 1024
+  timeout_ms: 30000
+  state_bytes: 134217728
+```
+
+The host --threads ceiling bounds per-session threads. Defaults preserve ONNX Runtime optimization behavior. Overrides can increase memory, decrease performance or alter numerical results; benchmark each recipe. Arbitrary session config strings and native libraries are not exposed to customer YAML. Step/time/state ceilings are interpreter limits, not hard native execution cancellation or total process memory limits.
+
+## Artifacts
+
+Optional repository metadata records a Hugging Face org/name, immutable 40-character revision, and explicit files list. The runner verifies local files exist under the staged root; downloading and authenticating a snapshot is the responsibility of the artifact service. Include external weight sidecars in the list. Use a dedicated read-only artifact root and isolated container.
+
+## Examples
+
+The examples/recipes directory contains a typed recurrent graph, tokenizer pipeline and half-precision graph. These are generated deterministic test fixtures, not benchmarks or compatibility claims for arbitrary HF models.

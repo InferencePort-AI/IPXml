@@ -82,7 +82,7 @@ pub struct Input {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum DType { Float32, Float64, Int64, Int32, Int8, Uint8, Bool, String }
+pub enum DType { Float32, Float64, Float16, Bfloat16, Int64, Int32, Int8, Uint8, Bool, String }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -174,6 +174,8 @@ fn make_tensor(dtype: DType, value: &Value, shape: Option<&[usize]>) -> Result<S
     Ok(match dtype {
         DType::Float32 => tensor!(f32, |v: &Value| { let x = v.as_f64().context("Expected number")? as f32; ensure!(x.is_finite(), "Non-finite float32"); Ok(x) }),
         DType::Float64 => tensor!(f64, |v: &Value| v.as_f64().filter(|v| v.is_finite()).context("Expected finite number")),
+        DType::Float16 => tensor!(half::f16, |v: &Value| { let x = half::f16::from_f64(v.as_f64().context("Expected number")?); ensure!(x.is_finite(), "Non-finite float16"); Ok(x) }),
+        DType::Bfloat16 => tensor!(half::bf16, |v: &Value| { let x = half::bf16::from_f64(v.as_f64().context("Expected number")?); ensure!(x.is_finite(), "Non-finite bfloat16"); Ok(x) }),
         DType::Int64 => tensor!(i64, |v: &Value| v.as_i64().context("Expected int64")),
         DType::Int32 => tensor!(i32, |v: &Value| Ok(i32::try_from(v.as_i64().context("Expected int32")?)?)),
         DType::Int8 => tensor!(i8, |v: &Value| Ok(i8::try_from(v.as_i64().context("Expected int8")?)?)),
@@ -200,6 +202,14 @@ fn export(slot: &Slot) -> Result<Value> {
     if let Ok((shape, data)) = t.try_extract_tensor::<f64>() {
         dims(shape)?; ensure!(data.iter().all(|x| x.is_finite()), "Non-finite float output");
         return Ok(json!({"dtype":"float64","shape":shape.to_vec(),"data":data}));
+    }
+    if let Ok((shape,data)) = t.try_extract_tensor::<half::f16>() {
+        dims(shape)?; ensure!(data.iter().all(|x| x.is_finite()), "Non-finite float16");
+        return Ok(json!({"dtype":"float16","shape":shape.to_vec(),"data":data.iter().map(|x| x.to_f32()).collect::<Vec<_>>()}));
+    }
+    if let Ok((shape,data)) = t.try_extract_tensor::<half::bf16>() {
+        dims(shape)?; ensure!(data.iter().all(|x| x.is_finite()), "Non-finite bfloat16");
+        return Ok(json!({"dtype":"bfloat16","shape":shape.to_vec(),"data":data.iter().map(|x| x.to_f32()).collect::<Vec<_>>()}));
     }
     extract!(i64, "int64"); extract!(i32, "int32"); extract!(i8, "int8"); extract!(u8, "uint8"); extract!(bool, "bool");
     bail!("Unsupported output tensor dtype")
@@ -351,6 +361,14 @@ impl RecipeRunner {
         collect_tokenizers(&recipe.pipeline, &root, &mut tokenizers)?;
         verify_invocations(&recipe.pipeline, &sessions)?;
         Ok(Self { recipe, sessions, tokenizers })
+    }
+
+    pub fn signatures(&self) -> Value {
+        json!(self.sessions.iter().map(|(id, s)| json!({
+            "id":id,
+            "inputs":s.inputs().iter().map(|i| json!({"name":i.name(),"type":format!("{:?}",i.dtype())})).collect::<Vec<_>>(),
+            "outputs":s.outputs().iter().map(|o| json!({"name":o.name(),"type":format!("{:?}",o.dtype())})).collect::<Vec<_>>()
+        })).collect::<Vec<_>>())
     }
 
     pub fn predict(&mut self, raw: &Value, seed: u64) -> Result<Value> {
