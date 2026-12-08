@@ -565,10 +565,12 @@ impl PipelineRunner {
     ) -> Result<HashMap<String, OutputValue>> {
         let mut model_outputs: HashMap<(String, String), CoreTensor> = HashMap::new();
 
+        let mut executed = std::collections::HashSet::new();
         for model in &mut self.models {
             if !should_run_model(model, inputs) {
                 continue;
             }
+            executed.insert(model.id.clone());
             let input_values = build_model_inputs(model, app, inputs, &model_outputs)?;
             let outputs = model
                 .session
@@ -603,9 +605,9 @@ impl PipelineRunner {
                 let output_value = process_output_tensor(tensor.clone(), spec, labels, inputs)?;
                 result.insert(spec.id.clone(), output_value);
             } else {
-                let mut value = output_value_for_spec(spec);
-                set_output_status(&mut value, "Missing output from model.");
-                result.insert(spec.id.clone(), value);
+                if executed.contains(&model_id) {
+                    return Err(anyhow!("Model '{}' did not produce output '{}'", model_id, source));
+                }
             }
         }
 
@@ -1206,7 +1208,7 @@ fn tensor_to_scores(tensor: &CoreTensor, labels: &[String]) -> Option<Vec<(Strin
         .cloned()
         .zip(values.into_iter())
         .collect::<Vec<_>>();
-    pairs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
     Some(pairs)
 }
 
