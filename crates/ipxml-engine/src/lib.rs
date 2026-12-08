@@ -11,3 +11,5 @@ pub mod recipe;
 mod tokenizer;
 
 pub mod artifacts;
+
+mod media;

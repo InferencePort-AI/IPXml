@@ -29,7 +29,7 @@ impl NativeTokenizer {
             self.inner.with_padding(Some(padding));
         } else { self.inner.with_padding(None); }
         let encoded = match pair { Some(other) => self.inner.encode((text,other),special), None => self.inner.encode(text,special) }.map_err(|e| anyhow!("Tokenization failed: {e}"))?;
-        ensure!(!encoded.is_empty() && encoded.len() <= max_length,"Invalid tokenization length");
+        ensure!(encoded.len() > 0 && encoded.len() <= max_length,"Invalid tokenization length");
         Ok(Encoded { ids: encoded.get_ids().iter().map(|&x| i64::from(x)).collect(), mask: encoded.get_attention_mask().iter().map(|&x| i64::from(x)).collect(), types: encoded.get_type_ids().iter().map(|&x| i64::from(x)).collect() })
     }
     pub fn decode(&self, ids: &[i64]) -> Result<String> {

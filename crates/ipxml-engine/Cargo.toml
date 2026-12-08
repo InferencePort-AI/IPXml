@@ -6,6 +6,8 @@ edition = "2024"
 [features]
 default = []
 server = ["dep:axum", "dep:tokio"]
+cuda = ["ort/cuda"]
+tensorrt = ["cuda", "ort/tensorrt"]
 
 [[bin]]
 name = "ipxml-serve"

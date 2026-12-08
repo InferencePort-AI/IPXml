@@ -9,6 +9,8 @@ Replace model-specific Python inference scripts with declarative, reusable YAML 
 
 ## Current preview
 
+- Versioned typed recipe interpreter, native Hugging Face tokenizer integration, public revision-pinned artifact staging, recurrent state and advanced session controls (new work requires CI validation).
+
 - File-backed ONNX repositories and external-data resolution, portable small-model bundles.
 - Ordered model graphs with named inputs/outputs, per-binding transforms and literal tensors.
 - Float32 tensor transforms, image decoding, output decoding and raw tensors.
@@ -16,10 +18,10 @@ Replace model-specific Python inference scripts with declarative, reusable YAML 
 
 ## Priority: recipe completeness
 
-1. Native typed values: preserve int64 token IDs, bool masks, float16/bfloat16 caches and model output types without float32 round-tripping.
-2. Native Hugging Face tokenizer.json and processor configuration support, including padding, truncation, special tokens, masks and detokenization.
+1. Extend native typed operators, add device-local transforms and validate large cache workloads.
+2. Expand Hugging Face processor configuration and chat templates; verify tokenizer behavior against reference pipelines.
 3. Named tensor expressions: combine inputs and intermediate tensors, broadcasting, concatenation, slicing, padding, pooling, reductions and model-specific decode operators.
-4. Bounded execution control flow: loops, state, stop conditions, sampling, KV-cache reuse and token streaming; diffusion schedulers and multimodal pipelines.
+4. Expand generation and continuous batching, model-specific KV cache handling, token streaming, diffusion schedulers and multimodal pipelines.
 5. Artifact resolution: pin Hugging Face commit revisions, materialize only declared graphs/sidecars/tokenizers/configs into isolated immutable snapshots. No remote Python execution by default.
 6. Backend/hardware selection: CPU, GPU execution providers, precision, graph optimizations, memory policies and large-model compatibility.
 

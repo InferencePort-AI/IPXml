@@ -102,3 +102,13 @@ Use real revision and digest values. Pinning alone is not independent integrity 
 - shape_of: emit native int64 shape dimensions.
 - slice: select axis ranges for float32/int64/float16/bfloat16.
 - binary: explicitly named float32 broadcast arithmetic (add/sub/mul/div/min/max).
+
+## Optional accelerator controls
+
+Build a runtime with the cuda or tensorrt Cargo feature only on compatible infrastructure. In advanced mode, execution.provider can be cpu, cuda, or tensorrt; device_id selects a visible device. TensorRT registers CUDA as a fallback provider. Set cpu_fallback: false to disallow CPU graph fallback. Unsupported builds or failed provider registration produce errors, not a silent CPU switch. GPU runtime libraries and physical hardware still need validation on the deployment host.
+
+## Media processing and detection
+
+Declare an input as type: bytes and supply a base64 string or an object containing base64. The image_decode step converts bounded images to float32 NCHW/NHWC RGB or grayscale arrays with explicit dimensions and resize filter; pixel values are 0–255, so scaling and normalization are explicit downstream transforms. The audio_decode step reads PCM/float WAV, mixes channels to mono and optionally performs linear resampling, producing [1,samples]. This is a waveform adapter, not a Mel/STFT processor. NMS consumes float32 XYXY boxes [N,4] and scores [N] and returns exact int64 selected row indices; it is single-class and deterministic.
+
+Recipe timeout now requests cooperative ONNX Runtime termination via RunOptions when the deadline expires. This is not a hard kernel/OS deadline. The orchestrator still needs a kill/restart policy and resource isolation.

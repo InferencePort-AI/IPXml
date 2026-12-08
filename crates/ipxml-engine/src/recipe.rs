@@ -60,11 +60,18 @@ pub struct Execution {
     pub inter_spinning: Option<bool>,
     pub optimization: Option<Optimization>,
     pub dimensions: BTreeMap<String, i64>,
+    pub provider: Option<Provider>,
+    pub device_id: Option<i32>,
+    pub cpu_fallback: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Optimization { Disabled, Basic, Extended, All }
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Provider { Cpu, Cuda, Tensorrt }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -84,7 +91,7 @@ pub struct Input {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum DType { Float32, Float64, Float16, Bfloat16, Int64, Int32, Int8, Uint8, Bool, String }
+pub enum DType { Float32, Float64, Float16, Bfloat16, Int64, Int32, Int8, Uint8, Bool, String, Bytes }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -103,6 +110,9 @@ pub enum Step {
     Slice { source: String, output: String, axis: usize, start: usize, end: usize },
     Alias { source: String, output: String },
     MaskedMean { source: String, mask: String, output: String },
+    ImageDecode { source: String, output: String, width: usize, height: usize, #[serde(default)] layout: ImageLayout, #[serde(default)] color: ImageColor, #[serde(default)] filter: ImageFilter },
+    AudioDecode { source: String, output: String, sample_rate: Option<u32> },
+    Nms { boxes: String, scores: String, output: String, iou_threshold: f32, score_threshold: f32, max_output: usize },
     Tokenize { source: String, pair: Option<String>, tokenizer: String, output: String, mask: String, token_type_ids: Option<String>, max_length: usize, #[serde(default)] pad_to_max: bool, pad_token: Option<String>, #[serde(default = "yes")] special_tokens: bool },
     Decode { source: String, tokenizer: String, output: String },
     Sample { source: String, output: String, #[serde(default)] temperature: f32, top_k: Option<usize>, top_p: Option<f32> },
@@ -113,6 +123,15 @@ fn yes() -> bool { true }
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Binary { Add, Sub, Mul, Div, Min, Max }
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageLayout { #[default] Nchw, Nhwc }
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageColor { #[default] Rgb, Grayscale }
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageFilter { Nearest, #[default] Triangle, CatmullRom, Lanczos3 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -120,13 +139,14 @@ pub struct Condition { pub source: String, pub equals: i64 }
 
 /// Native typed, request-local values. Graph outputs are retained as native ORT
 /// values until an operation actually requires CPU materialization.
-enum Slot { Tensor(std::sync::Arc<DynValue>), Text(String) }
+enum Slot { Tensor(std::sync::Arc<DynValue>), Text(String), Bytes(std::sync::Arc<Vec<u8>>) }
 
 impl Slot {
     fn native(value: DynValue) -> Self { Self::Tensor(std::sync::Arc::new(value)) }
     fn bytes(&self) -> Result<usize> {
         match self {
             Self::Text(s) => Ok(s.len()),
+            Self::Bytes(b) => Ok(b.len()),
             Self::Tensor(t) => {
                 use ort::value::ValueType;
                 let ValueType::Tensor { shape, .. } = t.dtype() else { bail!("Only dense tensors are supported") };
@@ -138,6 +158,7 @@ impl Slot {
     }
     fn tensor(&self) -> Result<&DynValue> { match self { Self::Tensor(t) => Ok(t), _ => bail!("Expected tensor") } }
     fn text(&self) -> Result<&str> { match self { Self::Text(s) => Ok(s), _ => bail!("Expected text") } }
+    fn binary(&self) -> Result<&[u8]> { match self { Self::Bytes(b) => Ok(b.as_slice()), _ => bail!("Expected bytes") } }
 }
 
 fn dims(shape: &[i64]) -> Result<usize> {
@@ -167,6 +188,14 @@ fn array_data<'a>(value: &'a Value, shape: Option<&[usize]>) -> Result<(Vec<usiz
 }
 
 fn make_tensor(dtype: DType, value: &Value, shape: Option<&[usize]>) -> Result<Slot> {
+    if dtype == DType::Bytes {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let encoded = value.as_str().or_else(|| value.as_object().filter(|o| o.len()==1).and_then(|o| o.get("base64")).and_then(Value::as_str)).context("Expected base64 bytes")?;
+        ensure!(encoded.len() <= 12 * 1024 * 1024, "Encoded bytes exceed limit");
+        let bytes = STANDARD.decode(encoded)?;
+        ensure!(!bytes.is_empty() && bytes.len() <= 8 * 1024 * 1024, "Bytes exceed limit or are empty");
+        return Ok(Slot::Bytes(std::sync::Arc::new(bytes)));
+    }
     if dtype == DType::String {
         let s = value.as_str().context("Expected string")?;
         ensure!(s.len() <= 1024 * 1024, "String exceeds byte limit");
@@ -192,12 +221,16 @@ fn make_tensor(dtype: DType, value: &Value, shape: Option<&[usize]>) -> Result<S
         DType::Int8 => tensor!(i8, |v: &Value| Ok(i8::try_from(v.as_i64().context("Expected int8")?)?)),
         DType::Uint8 => tensor!(u8, |v: &Value| Ok(u8::try_from(v.as_u64().context("Expected uint8")?)?)),
         DType::Bool => tensor!(bool, |v: &Value| v.as_bool().context("Expected bool")),
-        DType::String => unreachable!(),
+        DType::String | DType::Bytes => unreachable!(),
     })
 }
 
 fn export(slot: &Slot) -> Result<Value> {
-    let t = match slot { Slot::Text(s) => return Ok(json!(s)), Slot::Tensor(t) => t };
+    let t = match slot {
+        Slot::Text(s) => return Ok(json!(s)),
+        Slot::Bytes(_) => bail!("Raw binary output must be explicitly decoded before export"),
+        Slot::Tensor(t) => t
+    };
     macro_rules! extract {
         ($ty:ty, $name:literal) => {
             if let Ok((shape, data)) = t.try_extract_tensor::<$ty>() {
@@ -374,6 +407,40 @@ impl RecipeRunner {
                 configure!(with_optimization_level, level);
             }
             for (dimension, size) in opts.dimensions { ensure!(size > 0, "Dimension override must be positive"); builder = builder.with_dimension_override(dimension, size).map_err(|e| anyhow!("Dimension override: {e}"))?; }
+            if let Some(provider) = opts.provider {
+                let device = opts.device_id.unwrap_or(0);
+                ensure!((0..32).contains(&device), "Device id must be in 0..32");
+                match provider {
+                    Provider::Cpu => {
+                        builder = builder.with_no_environment_execution_providers().map_err(|e| anyhow!("CPU provider: {e}"))?;
+                    }
+                    Provider::Cuda => {
+                        #[cfg(feature="cuda")]
+                        {
+                            builder = builder.with_execution_providers([ort::ep::CUDA::default().with_device_id(device).build().error_on_failure()])
+                                .map_err(|e| anyhow!("CUDA provider: {e}"))?;
+                        }
+                        #[cfg(not(feature="cuda"))]
+                        bail!("This runtime was not built with CUDA support");
+                    }
+                    Provider::Tensorrt => {
+                        #[cfg(feature="tensorrt")]
+                        {
+                            builder = builder.with_execution_providers([
+                                ort::ep::TensorRT::default().with_device_id(device).build().error_on_failure(),
+                                ort::ep::CUDA::default().with_device_id(device).build().error_on_failure(),
+                            ]).map_err(|e| anyhow!("TensorRT provider: {e}"))?;
+                        }
+                        #[cfg(not(feature="tensorrt"))]
+                        bail!("This runtime was not built with TensorRT support");
+                    }
+                }
+                if !matches!(provider,Provider::Cpu) && opts.cpu_fallback == Some(false) {
+                    builder = builder.with_disable_cpu_fallback().map_err(|e| anyhow!("CPU fallback: {e}"))?;
+                }
+            } else {
+                ensure!(opts.device_id.is_none() && opts.cpu_fallback.is_none(), "Device and fallback settings require an explicit provider");
+            }
             let session = builder.commit_from_file(local_file(&root,&graph.path)?)?;
             sessions.insert(id.clone(), session);
         }
@@ -400,7 +467,9 @@ impl RecipeRunner {
             put(&mut state, name, make_tensor(input.dtype, v, input.shape.as_deref())?, self.recipe.limits.state_bytes)?;
         }
         let started = Instant::now();
-        let mut execution = ExecutionState { remaining: self.recipe.limits.steps, deadline: started + Duration::from_millis(self.recipe.limits.timeout_ms), limit: self.recipe.limits.state_bytes, rng: StdRng::seed_from_u64(seed), timings: Vec::new() };
+        let deadline = started + Duration::from_millis(self.recipe.limits.timeout_ms);
+        let watchdog = Deadline::new(deadline)?;
+        let mut execution = ExecutionState { remaining: self.recipe.limits.steps, deadline, run_options: watchdog.options.clone(), limit: self.recipe.limits.state_bytes, rng: StdRng::seed_from_u64(seed), timings: Vec::new() };
         execute(&self.recipe.pipeline, &mut self.sessions, &mut self.tokenizers, &mut state, &mut execution)?;
         let mut out = serde_json::Map::new();
         for (name, source) in &self.recipe.outputs { out.insert(name.clone(), export(get(&state,source)?)?); }
@@ -438,7 +507,34 @@ fn verify_invocations(steps: &[Step], sessions: &BTreeMap<String, Session>) -> R
     Ok(())
 }
 
-struct ExecutionState { remaining: usize, deadline: Instant, limit: usize, rng: StdRng, timings: Vec<Value> }
+// One watchdog per prediction, not per model step. Cooperative native
+// termination is requested at the deadline; a blocked kernel may still need
+// the host process supervisor to stop it.
+struct Deadline {
+    options: std::sync::Arc<ort::session::RunOptions>,
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl Deadline {
+    fn new(deadline: Instant) -> Result<Self> {
+        let options = std::sync::Arc::new(ort::session::RunOptions::new()?);
+        let target = options.clone();
+        let (tx,rx) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new().name("ipxml-deadline".into()).spawn(move || {
+            if matches!(rx.recv_timeout(deadline.saturating_duration_since(Instant::now())), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+                let _ = target.terminate();
+            }
+        })?;
+        Ok(Self { options, stop: Some(tx), thread: Some(thread) })
+    }
+}
+impl Drop for Deadline {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() { let _ = stop.send(()); }
+        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+    }
+}
+struct ExecutionState { remaining: usize, deadline: Instant, run_options: std::sync::Arc<ort::session::RunOptions>, limit: usize, rng: StdRng, timings: Vec<Value> }
 impl ExecutionState {
     fn tick(&mut self) -> Result<()> { ensure!(self.remaining > 0 && Instant::now() <= self.deadline, "Recipe execution budget exceeded"); self.remaining -= 1; Ok(()) }
 }
@@ -451,7 +547,7 @@ fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers:
             Step::Copy { source, output } | Step::Alias { source, output } => {
                 // Native immutable values can be aliased without a host copy. Rebinding
                 // a variable never mutates the storage referenced by another slot.
-                let slot = match get(state,source)? { Slot::Text(s) => Slot::Text(s.clone()), Slot::Tensor(t) => Slot::Tensor(t.clone()) };
+                let slot = match get(state,source)? { Slot::Text(s) => Slot::Text(s.clone()), Slot::Tensor(t) => Slot::Tensor(t.clone()), Slot::Bytes(b) => Slot::Bytes(b.clone()) };
                 put(state,output,slot,e.limit)?;
             }
             Step::Drop { source } => { ensure!(state.remove(source).is_some(), "Unknown drop source"); }
@@ -460,7 +556,7 @@ fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers:
                 let now = Instant::now();
                 // Borrow native values directly, including int64 tokens and recurrent state.
                 let values = inputs.iter().map(|(name,slot)| Ok((name.as_str(), get(state,slot)?.tensor()?))).collect::<Result<Vec<_>>>()?;
-                let mut result = session.run(values)?;
+                let mut result = session.run_with_options(values,&*e.run_options)?;
                 let mut selected = Vec::new();
                 for (name, dest) in outputs {
                     let value = result.remove(name).with_context(|| format!("Missing graph output {name}"))?;
@@ -477,7 +573,7 @@ fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers:
             }
             Step::Cast { source, output, dtype } => {
                 let mut v = export(get(state,source)?)?;
-                ensure!(v.is_object() && *dtype != DType::String, "Cast supports numeric tensors");
+                ensure!(v.is_object() && !matches!(dtype,DType::String|DType::Bytes), "Cast supports numeric tensors");
                 v["dtype"] = serde_json::to_value(dtype)?;
                 if matches!(dtype,DType::Int64|DType::Int32|DType::Int8|DType::Uint8) {
                     for item in v["data"].as_array_mut().context("Missing data")? {
@@ -589,6 +685,21 @@ fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers:
                     for hi in 0..h { pooled[[bi,hi]] /= count as f32; }
                 }
                 put(state,output,from_float(pooled)?,e.limit)?;
+            }
+            Step::ImageDecode { source, output, width, height, layout, color, filter } => {
+                let array = super::media::decode_image(get(state,source)?.binary()?,*width,*height,*layout,*color,*filter)?;
+                put(state,output,from_float(array)?,e.limit)?;
+            }
+            Step::AudioDecode { source, output, sample_rate } => {
+                let array = super::media::decode_audio(get(state,source)?.binary()?,*sample_rate)?;
+                put(state,output,from_float(array)?,e.limit)?;
+            }
+            Step::Nms { boxes, scores, output, iou_threshold, score_threshold, max_output } => {
+                let boxes = float_array(get(state,boxes)?)?;
+                let scores = float_array(get(state,scores)?)?;
+                let indices = super::media::nms(&boxes,&scores,*iou_threshold,*score_threshold,*max_output)?;
+                let n = indices.len();
+                put(state,output,Slot::native(Tensor::from_array((vec![n],indices))?.into_dyn()),e.limit)?;
             }
             Step::Tokenize { source, pair, tokenizer, output, mask, token_type_ids, max_length, pad_to_max, pad_token, special_tokens } => {
                 let text = get(state,source)?.text()?;
