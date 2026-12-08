@@ -45,6 +45,7 @@ fn main() -> Result<()> {
         Command::Check { recipe, artifact_root, threads } => {
             let r = RecipeRunner::new(read_recipe(&recipe)?,&artifact_root,threads)?;
             println!("Valid recipe: {}",r.recipe.name);
+            println!("{}",serde_json::to_string_pretty(&r.plan_summary())?);
         }
         Command::Predict { recipe, artifact_root, input, threads, seed } => {
             let mut raw = String::new(); File::open(input)?.take(8*1024*1024+1).read_to_string(&mut raw)?;

@@ -34,6 +34,9 @@ struct Args {
     threads: usize,
     #[arg(long, default_value_t = 8 * 1024 * 1024)]
     max_body_bytes: usize,
+    /// Maximum native retained recipe state per request (not process RSS).
+    #[arg(long, default_value_t=256*1024*1024)]
+    max_state_bytes: usize,
 }
 
 enum Worker { Legacy(PipelineRunner), Recipe(RecipeRunner) }
@@ -226,10 +229,10 @@ async fn main() -> Result<()> {
     let (definition, signatures, pool) = if let Some(recipe_path) = &args.recipe {
         let recipe = read_recipe(recipe_path)?;
         let root = args.artifact_root.as_deref().unwrap_or_else(|| recipe_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new(".")));
-        let first = RecipeRunner::new(recipe.clone(), root, args.threads)?;
+        let first = RecipeRunner::new_with_ceiling(recipe.clone(), root, args.threads,args.max_state_bytes)?;
         let signatures = first.signatures();
         let mut pool = vec![Worker::Recipe(first)];
-        for _ in 1..args.workers { pool.push(Worker::Recipe(RecipeRunner::new(recipe.clone(), root, args.threads)?)); }
+        for _ in 1..args.workers { pool.push(Worker::Recipe(RecipeRunner::new_with_ceiling(recipe.clone(), root, args.threads,args.max_state_bytes)?)); }
         (Definition::Recipe(recipe), signatures, pool)
     } else {
         let mut definition = match (&args.bundle, &args.manifest) {

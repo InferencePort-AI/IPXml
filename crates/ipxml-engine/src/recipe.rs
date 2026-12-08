@@ -10,7 +10,9 @@ use ipxml_schema::OpSpec;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
 const MAX_VALUES: usize = 256;
-const MAX_BYTES: usize = 256 * 1024 * 1024;
+const DEFAULT_HOST_BYTES: usize = 256 * 1024 * 1024;
+const MAX_BYTES: usize = 8 * 1024 * 1024 * 1024u64 as usize;
+const MAX_NATIVE_ELEMENTS: usize = 512 * 1024 * 1024;
 const MAX_STEPS: usize = 4096;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -28,6 +30,9 @@ pub struct Recipe {
     pub limits: Limits,
     #[serde(default)]
     pub repository: Option<Repository>,
+    /// Opt-in last-use reclamation for straight-line recipes.
+    #[serde(default)]
+    pub reclaim_unused: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -101,6 +106,7 @@ pub enum Step {
     Drop { source: String },
     Emit { source: String, name: String },
     Infer { model: String, inputs: BTreeMap<String, String>, outputs: BTreeMap<String, String> },
+    Parallel { graphs: Vec<Invocation> },
     Transform { source: String, output: String, operations: Vec<OpSpec> },
     Cast { source: String, output: String, dtype: DType },
     Reshape { source: String, output: String, shape: Vec<usize> },
@@ -119,6 +125,13 @@ pub enum Step {
     Sample { source: String, output: String, #[serde(default)] temperature: f32, top_k: Option<usize>, top_p: Option<f32> },
     Repeat { count: usize, #[serde(default)] until: Option<Condition>, steps: Vec<Step> },
     If { condition: Condition, then: Vec<Step>, #[serde(default)] otherwise: Vec<Step> },
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Invocation {
+    pub model: String,
+    pub inputs: BTreeMap<String, String>,
+    pub outputs: BTreeMap<String, String>,
 }
 fn yes() -> bool { true }
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
@@ -165,13 +178,15 @@ impl Slot {
 fn dims(shape: &[i64]) -> Result<usize> {
     let shape = shape.iter().map(|&x| usize::try_from(x).context("Invalid concrete dimension")).collect::<Result<Vec<_>>>()?;
     // Empty sequence/cache tensors are useful; enforce rank and size regardless.
-    ensure!(shape.len() <= 8 && shape.iter().all(|&d| d <= crate::MAX_TENSOR_ELEMENTS), "Tensor dimensions exceed limits");
+    ensure!(shape.len() <= 8 && shape.iter().all(|&d| d <= MAX_NATIVE_ELEMENTS), "Tensor dimensions exceed limits");
     let n = shape.iter().try_fold(1usize, |a,b| a.checked_mul(*b)).context("Shape overflow")?;
-    ensure!(n <= crate::MAX_TENSOR_ELEMENTS, "Tensor element limit");
+    ensure!(n <= MAX_NATIVE_ELEMENTS, "Native tensor element limit");
     Ok(n)
 }
 fn check_shape(shape: &[usize]) -> Result<usize> {
-    dims(&shape.iter().map(|&x| i64::try_from(x).context("Dimension overflow")).collect::<Result<Vec<_>>>()?)
+    let n = dims(&shape.iter().map(|&x| i64::try_from(x).context("Dimension overflow")).collect::<Result<Vec<_>>>()?)?;
+    ensure!(n <= crate::MAX_TENSOR_ELEMENTS, "CPU tensor operation element limit");
+    Ok(n)
 }
 fn array_data<'a>(value: &'a Value, shape: Option<&[usize]>) -> Result<(Vec<usize>, Vec<&'a Value>)> {
     if let Some(obj) = value.as_object() {
@@ -232,6 +247,7 @@ fn export(slot: &Slot) -> Result<Value> {
         Slot::Bytes(_) => bail!("Raw binary output must be explicitly decoded before export"),
         Slot::Tensor(t) => t
     };
+    ensure!(slot.bytes()? <= 64 * 1024 * 1024,"Tensor too large for JSON export; retain it in native state");
     macro_rules! extract {
         ($ty:ty, $name:literal) => {
             if let Ok((shape, data)) = t.try_extract_tensor::<$ty>() {
@@ -266,7 +282,10 @@ fn get<'a>(state: &'a HashMap<String, Slot>, name: &str) -> Result<&'a Slot> {
 
 fn put(state: &mut HashMap<String, Slot>, name: &str, slot: Slot, limit: usize) -> Result<()> {
     ensure!(!name.is_empty() && name.len() <= 128, "Invalid slot name");
-    let total = state.iter().filter(|(k,_)| k.as_str() != name).try_fold(slot.bytes()?, |a,(_,v)| {
+    let mut seen = HashSet::new();
+    let total = std::iter::once(&slot).chain(state.iter().filter(|(k,_)| k.as_str()!=name).map(|(_,v)|v)).try_fold(0usize, |a,v| {
+        let id = match v { Slot::Tensor(t)=>Some(std::sync::Arc::as_ptr(t) as usize), Slot::Bytes(b)=>Some(std::sync::Arc::as_ptr(b) as usize), Slot::Text(_)=>None };
+        if id.is_some_and(|id| !seen.insert(id)) { return Ok(a); }
         a.checked_add(v.bytes()?).context("State byte overflow")
     })?;
     ensure!(total <= limit && (state.contains_key(name) || state.len() < MAX_VALUES), "Recipe state limit");
@@ -276,7 +295,7 @@ fn put(state: &mut HashMap<String, Slot>, name: &str, slot: Slot, limit: usize) 
 fn float_array(slot: &Slot) -> Result<ArrayD<f32>> {
     let t = slot.tensor()?;
     let (shape, data) = t.try_extract_tensor::<f32>().context("Operation requires float32; use explicit cast")?;
-    dims(shape)?;
+    ensure!(dims(shape)? <= crate::MAX_TENSOR_ELEMENTS,"CPU materialization limit");
     let shape = shape.iter().map(|&x| x as usize).collect::<Vec<_>>();
     Ok(ArrayD::from_shape_vec(IxDyn(&shape), data.to_vec())?)
 }
@@ -337,6 +356,7 @@ impl Recipe {
         }
         let mut n = 0;
         validate_steps(&self.pipeline, self, 0, &mut n)?;
+        super::plan::compile(self)?;
         Ok(())
     }
 }
@@ -349,6 +369,15 @@ fn validate_steps(steps: &[Step], recipe: &Recipe, depth: usize, n: &mut usize) 
             Step::Infer { model, inputs, outputs } => {
                 ensure!(recipe.models.contains_key(model) && !inputs.is_empty() && !outputs.is_empty(), "Invalid graph invocation");
                 ensure!(outputs.values().collect::<HashSet<_>>().len() == outputs.len(), "Duplicate graph output slots");
+            }
+            Step::Parallel { graphs } => {
+                ensure!(recipe.advanced && (2..=8).contains(&graphs.len()), "Parallel requires advanced mode and 2..=8 graphs");
+                let mut models = HashSet::new(); let mut dests = HashSet::new();
+                for graph in graphs {
+                    ensure!(recipe.models.contains_key(&graph.model) && models.insert(&graph.model) && !graph.inputs.is_empty() && !graph.outputs.is_empty(),"Invalid or repeated parallel graph");
+                    for dest in graph.outputs.values() { ensure!(dests.insert(dest),"Duplicate parallel output"); }
+                }
+                ensure!(graphs.iter().flat_map(|g|g.inputs.values()).all(|src| !dests.contains(src)),"Parallel graphs must not read each other's outputs");
             }
             Step::Repeat { count, steps, .. } => { ensure!(recipe.advanced && *count > 0 && *count <= recipe.limits.steps, "Repeat requires advanced mode and bounded count"); validate_steps(steps, recipe, depth + 1, n)?; }
             Step::If { then, otherwise, .. } => { ensure!(recipe.advanced, "If requires advanced mode"); validate_steps(then, recipe, depth + 1, n)?; validate_steps(otherwise, recipe, depth + 1, n)?; }
@@ -376,11 +405,18 @@ pub struct RecipeRunner {
     pub recipe: Recipe,
     sessions: BTreeMap<String, Session>,
     tokenizers: HashMap<String, super::tokenizer::NativeTokenizer>,
+    plan: super::plan::Plan,
 }
 
 impl RecipeRunner {
     pub fn new(recipe: Recipe, root: &Path, thread_ceiling: usize) -> Result<Self> {
+        Self::new_with_ceiling(recipe,root,thread_ceiling,DEFAULT_HOST_BYTES)
+    }
+
+    pub fn new_with_ceiling(recipe: Recipe, root: &Path, thread_ceiling: usize, host_state_bytes: usize) -> Result<Self> {
         recipe.validate()?;
+        ensure!(recipe.limits.state_bytes<=host_state_bytes && host_state_bytes<=MAX_BYTES,"Recipe state budget exceeds host ceiling");
+        let plan=super::plan::compile(&recipe)?;
         ensure!((1..=128).contains(&thread_ceiling), "Invalid thread ceiling");
         let root = root.canonicalize()?;
         if let Some(repo) = &recipe.repository {
@@ -448,8 +484,10 @@ impl RecipeRunner {
         let mut tokenizers = HashMap::new();
         collect_tokenizers(&recipe.pipeline, &root, &mut tokenizers)?;
         verify_invocations(&recipe.pipeline, &sessions)?;
-        Ok(Self { recipe, sessions, tokenizers })
+        Ok(Self { recipe, sessions, tokenizers, plan })
     }
+
+    pub fn plan_summary(&self) -> Value { self.plan.summary() }
 
     pub fn signatures(&self) -> Value {
         json!(self.sessions.iter().map(|(id, s)| json!({
@@ -477,7 +515,14 @@ impl RecipeRunner {
         let deadline = started + Duration::from_millis(self.recipe.limits.timeout_ms);
         let watchdog = Deadline::new(deadline,cancelled.clone())?;
         let mut execution = ExecutionState { remaining: self.recipe.limits.steps, deadline, run_options: watchdog.options.clone(), cancelled, event_sink, limit: self.recipe.limits.state_bytes, rng: StdRng::seed_from_u64(seed), timings: Vec::new() };
-        execute(&self.recipe.pipeline, &mut self.sessions, &mut self.tokenizers, &mut state, &mut execution)?;
+        if self.recipe.reclaim_unused {
+            for (step,live) in self.recipe.pipeline.iter().zip(&self.plan.live_after) {
+                execute(std::slice::from_ref(step), &mut self.sessions, &mut self.tokenizers, &mut state, &mut execution)?;
+                state.retain(|name,_|live.contains(name));
+            }
+        } else {
+            execute(&self.recipe.pipeline, &mut self.sessions, &mut self.tokenizers, &mut state, &mut execution)?;
+        }
         let mut out = serde_json::Map::new();
         for (name, source) in &self.recipe.outputs { out.insert(name.clone(), export(get(&state,source)?)?); }
         Ok(json!({"outputs":out,"timing":{"total_ms":started.elapsed().as_secs_f64()*1000.0,"stages":execution.timings}}))
@@ -505,6 +550,11 @@ fn verify_invocations(steps: &[Step], sessions: &BTreeMap<String, Session>) -> R
                 let s = &sessions[model];
                 ensure!(inputs.len() == s.inputs().len() && s.inputs().iter().all(|i| inputs.contains_key(i.name())), "Graph {model} input names do not match signature");
                 ensure!(outputs.keys().all(|name| s.outputs().iter().any(|o| o.name() == name)), "Graph {model} has unknown output");
+            }
+            Step::Parallel { graphs } => {
+                for g in graphs {
+                    verify_invocations(&[Step::Infer{model:g.model.clone(),inputs:g.inputs.clone(),outputs:g.outputs.clone()}],sessions)?;
+                }
             }
             Step::Repeat { steps, .. } => verify_invocations(steps,sessions)?,
             Step::If { then, otherwise, .. } => { verify_invocations(then,sessions)?; verify_invocations(otherwise,sessions)?; }
@@ -585,6 +635,48 @@ fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers:
                 drop(result);
                 for (dest, value) in selected { put(state,dest,value,e.limit)?; }
                 e.timings.push(json!({"model":model,"ms":now.elapsed().as_secs_f64()*1000.0}));
+            }
+            Step::Parallel { graphs } => {
+                // Each graph has an independent session and immutable inputs.
+                // Remove the sessions from the map for the duration of the scoped
+                // workers, then restore even when an inference returns an error.
+                let mut jobs=Vec::new();
+                for graph in graphs {
+                    let session=sessions.remove(&graph.model).context("Missing parallel graph")?;
+                    jobs.push((graph,session));
+                }
+                let options=&*e.run_options;
+                let shared=&*state;
+                let outcomes=std::thread::scope(|scope| {
+                    let handles=jobs.into_iter().map(|(g,mut session)|scope.spawn(move || {
+                        let started=Instant::now();
+                        let result=(|| -> Result<Vec<(String,Slot)>> {
+                            let values=g.inputs.iter().map(|(name,src)|Ok((name.as_str(),get(shared,src)?.tensor()?))).collect::<Result<Vec<_>>>()?;
+                            let mut result=session.run_with_options(values,options)?;
+                            let mut selected=Vec::new();
+                            for (name,dest) in &g.outputs {
+                                selected.push((dest.clone(),Slot::native(result.remove(name).context("Missing parallel output")?)));
+                            }
+                            Ok(selected)
+                        })();
+                        (g.model.clone(),session,result,started.elapsed().as_secs_f64()*1000.0)
+                    })).collect::<Vec<_>>();
+                    handles.into_iter().map(|h|h.join()).collect::<Vec<_>>()
+                });
+                let mut pending=Vec::new();
+                let mut failure=None;
+                for outcome in outcomes {
+                    match outcome {
+                        Ok((id,session,result,ms))=>{
+                            sessions.insert(id.clone(),session);
+                            e.timings.push(json!({"model":id,"ms":ms,"parallel":true}));
+                            match result { Ok(values)=>pending.extend(values),Err(err)=>failure=Some(err) }
+                        }
+                        Err(panic)=>std::panic::resume_unwind(panic),
+                    }
+                }
+                if let Some(err)=failure { return Err(err); }
+                for (name,value) in pending { put(state,&name,value,e.limit)?; }
             }
             Step::Transform { source, output, operations } => {
                 let mut tensor = CoreTensor::new(float_array(get(state,source)?)?);
