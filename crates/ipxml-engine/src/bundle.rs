@@ -1,4 +1,5 @@
-use std::{collections::HashMap, path::{Path, PathBuf}};
+use std::{collections::HashMap, fs::File, io::Read, path::{Path, PathBuf}};
+use anyhow::{Context, bail};
 use ipxml_bundle::{read_ipxml_from_bundle, read_model_from_bundle, read_asset_from_bundle};
 use ipxml_schema::{IpxmlApp, load_ipxml_from_str};
 use crate::ModelEntry;
@@ -21,7 +22,7 @@ pub fn load_bundle(bundle: &Path) -> anyhow::Result<BundleDefinition> {
         let bytes = read_model_from_bundle(&bundle, &model.path)?;
         total = total.checked_add(bytes.len()).ok_or_else(|| anyhow::anyhow!("Model size overflow"))?;
         if total > 1024 * 1024 * 1024 { return Err(anyhow::anyhow!("Aggregate model byte limit exceeded")); }
-        models.push(ModelEntry { id: model.id, bytes, inputs: model.inputs, when: model.when, rules: model.rules });
+        models.push(ModelEntry { id: model.id, bytes, file: None, inputs: model.inputs, when: model.when, rules: model.rules });
     }
     let labels = load_labels_from_bundle(&bundle, &app)?;
     Ok(BundleDefinition { app, models, labels })
@@ -102,3 +103,43 @@ fn resolve_models(app: &ipxml_schema::IpxmlApp) -> anyhow::Result<Vec<ModelResol
     ))
 }
 
+
+/// Load a manifest against an already staged, trusted model repository.
+/// Model graphs and sidecars remain on disk: no ZIP construction or in-memory
+/// graph copy is required, and ONNX Runtime resolves external data next to the graph.
+/// The caller must isolate the filesystem before loading untrusted ONNX artifacts.
+pub fn load_project(manifest: &Path, artifact_root: Option<&Path>) -> anyhow::Result<BundleDefinition> {
+    let source_file = File::open(manifest).context("open project manifest")?;
+    let mut source = String::new();
+    source_file.take(ipxml_bundle::MAX_SCHEMA_BYTES + 1).read_to_string(&mut source)?;
+    if source.len() as u64 > ipxml_bundle::MAX_SCHEMA_BYTES { bail!("Manifest exceeds byte limit"); }
+    let app = load_ipxml_from_str(&source)?;
+    ipxml_schema::validate_app(&app).map_err(anyhow::Error::msg)?;
+    let root = artifact_root.unwrap_or_else(|| manifest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))).canonicalize()?;
+    let mut models = Vec::new();
+    for model in resolve_models(&app)? {
+        let path = project_path(&root, &model.path)?;
+        models.push(ModelEntry { id: model.id, bytes: Vec::new(), file: Some(path), inputs: model.inputs, when: model.when, rules: model.rules });
+    }
+    let mut labels = HashMap::new();
+    for output in &app.outputs {
+        if let Some(spec) = &output.labels {
+            if let Some(inline) = &spec.inline { labels.insert(output.id.clone(), inline.clone()); }
+            else if let Some(path) = &spec.path {
+                let bytes = ipxml_bundle::read_project_file(&root, path, ipxml_bundle::MAX_ASSET_BYTES)?;
+                let source = String::from_utf8(bytes)?;
+                let list = if source.trim_start().starts_with('[') { serde_json::from_str::<Vec<String>>(&source)? }
+                else { source.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_owned).collect() };
+                labels.insert(output.id.clone(), list);
+            }
+        }
+    }
+    Ok(BundleDefinition { app, models, labels })
+}
+
+fn project_path(root: &Path, relative: &str) -> anyhow::Result<PathBuf> {
+    ipxml_schema::validate_relative_path(relative).map_err(anyhow::Error::msg)?;
+    let path = root.join(relative).canonicalize().with_context(|| format!("Resolve model {relative}"))?;
+    if !path.starts_with(root) || !path.is_file() { bail!("Model must be a regular file inside artifact root: {relative}"); }
+    Ok(path)
+}

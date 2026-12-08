@@ -11,6 +11,8 @@ use rhai::{Engine, Scope};
 pub struct ModelEntry {
     pub id: String,
     pub bytes: Vec<u8>,
+    /// Direct project models are loaded by path to preserve ONNX external-data resolution.
+    pub file: Option<std::path::PathBuf>,
     pub inputs: Option<Vec<ModelInputBinding>>,
     pub when: Option<String>,
     pub rules: Option<Vec<ipxml_schema::RuleSpec>>,
@@ -52,9 +54,10 @@ impl PipelineRunner {
             if let Some(threads) = intra_threads {
                 builder = builder.with_intra_threads(threads).map_err(|e| anyhow!("configure ONNX threads: {e}"))?;
             }
-            let session = builder
-                .commit_from_memory(&entry.bytes)
-                .context("load ONNX model")?;
+            let session = match &entry.file {
+                Some(path) => builder.commit_from_file(path).context("load file-backed ONNX model")?,
+                None => builder.commit_from_memory(&entry.bytes).context("load bundled ONNX model")?,
+            };
 
             let input_meta = session
                 .inputs()
@@ -109,6 +112,9 @@ impl PipelineRunner {
             for (name, source) in bindings {
                 if !model.input_meta.contains_key(name) || !bound.insert(name) {
                     return Err(anyhow!("Invalid or duplicate input binding {name} for {}", model.id));
+                }
+                if model.input_bindings.as_ref().and_then(|bs| bs.iter().find(|b| b.name == name)).is_some_and(|b| b.constant.is_some()) {
+                    continue;
                 }
                 if let Some((id, output)) = source.split_once(':') {
                     if !previous.get(id).is_some_and(|outputs| outputs.contains(output)) {
@@ -257,50 +263,38 @@ fn build_model_inputs(
     inputs: &HashMap<String, InputValue>,
     model_outputs: &HashMap<(String, String), CoreTensor>,
 ) -> Result<Vec<(String, Tensor<f32>)>> {
-    let bindings: Vec<(String, String)> = if let Some(bindings) = &model.input_bindings {
-        bindings
-            .iter()
-            .map(|binding| (binding.name.clone(), binding.source.clone()))
-            .collect()
-    } else {
-        model
-            .input_meta
-            .values()
-            .map(|meta| (meta.name.clone(), meta.name.clone()))
-            .collect()
+    let bindings: Vec<ModelInputBinding> = match &model.input_bindings {
+        Some(bindings) => bindings.clone(),
+        None => model.input_meta.values().map(|meta| ModelInputBinding {
+            name: meta.name.clone(), source: meta.name.clone(), constant: None, preprocess: None,
+        }).collect(),
     };
 
     let mut input_values: Vec<(String, Tensor<f32>)> = Vec::new();
-    for (input_name, source) in bindings {
-        if let Some((model_id, output_name)) = parse_model_output_source(&source) {
-            let tensor = model_outputs
-                .get(&(model_id.clone(), output_name.clone()))
-                .ok_or_else(|| {
-                    anyhow!(
-                        "Missing model output '{}:{}' for input '{}'",
-                        model_id,
-                        output_name,
-                        input_name
-                    )
-                })?;
-            let meta = model.input_meta.get(&input_name).with_context(|| format!("Unknown graph input {input_name}"))?;
-            validate_model_shape(&meta.shape, tensor.shape())?;
-            let ort_tensor =
-                Tensor::from_array(tensor.clone().into_data()).context("create chained input")?;
-            input_values.push((input_name, ort_tensor));
+    for binding in bindings {
+        let input_name = binding.name;
+        let source = binding.source;
+        let meta = model.input_meta.get(&input_name).with_context(|| format!("Unknown graph input {input_name}"))?;
+        let mut tensor = if let Some(constant) = binding.constant {
+            let count = bounded_elements(&constant.shape)?;
+            if constant.data.len() != count { return Err(anyhow!("Constant tensor length does not match shape")); }
+            CoreTensor::new(ArrayD::from_shape_vec(IxDyn(&constant.shape), constant.data)?)
+        } else if let Some((model_id, output_name)) = parse_model_output_source(&source) {
+            model_outputs.get(&(model_id, output_name)).cloned()
+                .with_context(|| format!("Missing upstream tensor {source} for input {input_name}"))?
         } else {
-            let spec = find_input(app, &source)
-                .ok_or_else(|| anyhow!("Missing input spec for {}", source))?;
-            let value = inputs
-                .get(&source)
-                .ok_or_else(|| anyhow!("Missing input value for {}", source))?;
-            let meta = model
-                .input_meta
-                .get(&input_name)
-                .ok_or_else(|| anyhow!("Missing model input '{}'", input_name))?;
-            let tensor = build_input_tensor(meta, spec, value, inputs)?;
-            input_values.push((input_name, tensor));
+            let spec = find_input(app, &source).with_context(|| format!("Missing input spec for {source}"))?;
+            let value = inputs.get(&source).with_context(|| format!("Missing input value for {source}"))?;
+            build_input_array(meta, spec, value, inputs)?
+        };
+        if let Some(ops) = &binding.preprocess {
+            let resolved = resolve_conditional_ops(ops, inputs);
+            tensor = apply_ops(tensor, &resolved)?;
         }
+        bounded_elements(tensor.shape())?;
+        validate_model_shape(&meta.shape, tensor.shape())?;
+        if tensor.data.iter().any(|v| !v.is_finite()) { return Err(anyhow!("Non-finite tensor for {input_name}")); }
+        input_values.push((input_name, Tensor::from_array(tensor.into_data()).context("create model input")?));
     }
 
     Ok(input_values)
@@ -336,12 +330,12 @@ fn resolve_output_model_id(spec: &OutputSpec, models: &[ModelRunner]) -> Result<
     }
 }
 
-fn build_input_tensor(
+fn build_input_array(
     input: &InputMeta,
     spec: &InputSpec,
     value: &InputValue,
     inputs: &HashMap<String, InputValue>,
-) -> Result<Tensor<f32>> {
+) -> Result<CoreTensor> {
     let shape = resolve_shape(spec.tensor.as_ref(), &input.shape, value)?;
     let array = match value {
         InputValue::Tensor { shape, data } => {
@@ -379,9 +373,7 @@ fn build_input_tensor(
         tensor = apply_ops(tensor, &resolved)?;
     }
     bounded_elements(tensor.shape())?;
-    validate_model_shape(&input.shape, tensor.shape())?;
-    if tensor.data.iter().any(|value| !value.is_finite()) { return Err(anyhow!("Non-finite input tensor for {}", spec.id)); }
-    Tensor::from_array(tensor.into_data()).context("create input tensor")
+    Ok(tensor)
 }
 
 pub const MAX_TENSOR_ELEMENTS: usize = 16 * 1024 * 1024;
@@ -557,7 +549,10 @@ fn image_to_array(path: &str, spec: &InputSpec, shape: &[usize]) -> Result<Array
     let (layout, channels, height, width) = resolve_image_layout(spec, shape, &image)?;
     bounded_elements(&[height as usize, width as usize, channels])?;
     if channels != 1 && channels != 3 { return Err(anyhow!("Only grayscale and RGB images are supported")); }
-    let image = resize_if_needed(image, height, width);
+    // Do not silently resize to the model's final dimensions before an explicit
+    // resize/crop sequence. The graph shape is validated after all transforms.
+    let explicit_spatial = spec.preprocess.as_ref().is_some_and(|ops| ops.iter().any(|op| matches!(op, ipxml_schema::OpSpec::Resize { .. } | ipxml_schema::OpSpec::CenterCrop { .. })));
+    let image = if explicit_spatial { image } else { resize_if_needed(image, height, width) };
 
     let array = match channels {
         1 => image_to_grayscale(&image),

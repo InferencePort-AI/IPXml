@@ -50,8 +50,42 @@ pub fn apply_op(tensor: Tensor, op: &OpSpec) -> Result<Tensor> {
             normalize(tensor, *scale, mean.as_ref(), std.as_ref())
         }
         OpSpec::Scale { factor } => Ok(Tensor::new(tensor.data.mapv(|v| v * *factor))),
+        OpSpec::Sigmoid => Ok(Tensor::new(tensor.data.mapv(|v| if v >= 0.0 { 1.0 / (1.0 + (-v).exp()) } else { let e = v.exp(); e / (1.0 + e) }))),
+        OpSpec::Relu => Ok(Tensor::new(tensor.data.mapv(|v| v.max(0.0)))),
+        OpSpec::Tanh => Ok(Tensor::new(tensor.data.mapv(f32::tanh))),
+        OpSpec::Exp => Ok(Tensor::new(tensor.data.mapv(f32::exp))),
+        OpSpec::Log => Ok(Tensor::new(tensor.data.mapv(f32::ln))),
+        OpSpec::Abs => Ok(Tensor::new(tensor.data.mapv(f32::abs))),
+        OpSpec::Sqrt => Ok(Tensor::new(tensor.data.mapv(f32::sqrt))),
+        OpSpec::Pow { exponent } => Ok(Tensor::new(tensor.data.mapv(|v| v.powf(*exponent)))),
+        OpSpec::L2Normalize { axis, epsilon } => {
+            let axis = normalize_axis(axis.unwrap_or(-1), tensor.ndim())?;
+            let eps = epsilon.unwrap_or(1e-12);
+            if !eps.is_finite() || eps <= 0.0 { return Err(anyhow!("L2 epsilon must be positive")); }
+            let mut data = tensor.data;
+            for mut lane in data.lanes_mut(Axis(axis)) {
+                let norm = lane.iter().map(|&v| (v as f64).powi(2)).sum::<f64>().sqrt().max(eps as f64);
+                lane.mapv_inplace(|v| (v as f64 / norm) as f32);
+            }
+            Ok(Tensor::new(data))
+        }
+        OpSpec::Slice { axis, start, end } => {
+            let axis = normalize_axis(*axis, tensor.ndim())?;
+            if start >= end || *end > tensor.shape()[axis] { return Err(anyhow!("Invalid slice range")); }
+            Ok(Tensor::new(tensor.data.slice_axis(Axis(axis), ndarray::Slice::from(*start..*end)).to_owned()))
+        }
+        OpSpec::Gather { axis, indices } => {
+            let axis = normalize_axis(*axis, tensor.ndim())?;
+            if indices.is_empty() || indices.iter().any(|&i| i >= tensor.shape()[axis]) { return Err(anyhow!("Gather index out of bounds")); }
+            let elements = tensor.data.len() / tensor.shape()[axis];
+            if elements.checked_mul(indices.len()).is_none_or(|n| n > 16 * 1024 * 1024) { return Err(anyhow!("Gather exceeds element limit")); }
+            Ok(Tensor::new(tensor.data.select(Axis(axis), indices)))
+        }
         OpSpec::Cast { dtype } => cast(tensor, dtype),
-        OpSpec::Clip { min, max } => Ok(Tensor::new(tensor.data.mapv(|v| v.clamp(*min, *max)))),
+        OpSpec::Clip { min, max } => {
+            if !min.is_finite() || !max.is_finite() || min > max { return Err(anyhow!("Invalid clip bounds")); }
+            Ok(Tensor::new(tensor.data.mapv(|v| v.clamp(*min, *max))))
+        },
         OpSpec::Transpose { axes } => transpose(tensor, axes),
         OpSpec::Reshape { shape } => reshape(tensor, shape),
         OpSpec::Squeeze { axes } => squeeze(tensor, axes.as_deref()),
@@ -93,7 +127,8 @@ fn evaluate_condition(when: Option<&str>, rules: Option<&[RuleSpec]>) -> bool {
 }
 
 fn eval_bool(expr: &str) -> bool {
-    let engine = Engine::new();
+    let mut engine = Engine::new();
+    engine.set_max_operations(10_000);
     engine.eval_expression::<bool>(expr).unwrap_or(false)
 }
 
@@ -197,6 +232,7 @@ pub fn topk_indices(
 
 pub fn eval_expr(tensor: Tensor, code: &str) -> Result<Tensor> {
     let mut engine = Engine::new();
+    engine.set_max_operations(100_000);
     engine.register_type::<Tensor>();
     engine.register_fn(
         "reshape",

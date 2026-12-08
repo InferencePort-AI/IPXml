@@ -36,7 +36,14 @@ pub struct ModelInputBinding {
     pub name: String,
     /// Source identifier. Can be a UI input id or a prior model output in the form
     /// "model_id:output_name".
+    #[serde(default)]
     pub source: String,
+    /// A literal tensor instead of a request input or previous graph output.
+    #[serde(default)]
+    pub constant: Option<TensorLiteral>,
+    /// Transform this particular graph input, including chained model outputs.
+    #[serde(default)]
+    pub preprocess: Option<Vec<OpSpec>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -221,6 +228,17 @@ pub enum OpSpec {
     Scale {
         factor: f32,
     },
+    Sigmoid,
+    Relu,
+    Tanh,
+    Exp,
+    Log,
+    Abs,
+    Sqrt,
+    Pow { exponent: f32 },
+    L2Normalize { axis: Option<isize>, epsilon: Option<f32> },
+    Slice { axis: isize, start: usize, end: usize },
+    Gather { axis: isize, indices: Vec<usize> },
     Cast {
         dtype: String,
     },

@@ -157,6 +157,7 @@ fn prepare_bundle(bundle: &PathBuf) -> anyhow::Result<(ipxml_schema::IpxmlApp, V
             Ok(ModelEntry {
                 id: model.id,
                 bytes,
+                file: None,
                 inputs: model.inputs,
                 when: model.when,
                 rules: model.rules,

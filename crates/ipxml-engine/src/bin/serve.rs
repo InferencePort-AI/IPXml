@@ -3,7 +3,7 @@ use std::{collections::HashMap, net::SocketAddr, path::PathBuf, sync::{Arc, Mute
 use anyhow::{Context, Result, bail};
 use axum::{Router, extract::{DefaultBodyLimit, State}, http::{HeaderMap, StatusCode}, response::{IntoResponse, Response}, routing::{get, post}, Json};
 use clap::Parser;
-use ipxml_engine::{PipelineRunner, load_bundle, parse_inputs, json_outputs};
+use ipxml_engine::{PipelineRunner, load_bundle, load_project, parse_inputs, json_outputs};
 use ipxml_schema::IpxmlApp;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
@@ -11,8 +11,14 @@ use tokio::sync::Semaphore;
 #[derive(Parser)]
 #[command(name = "ipxml-serve", about = "Serve a trusted IPXml deployment using persistent ONNX sessions")]
 struct Args {
-    #[arg(long)]
-    bundle: PathBuf,
+    #[arg(long, conflicts_with = "manifest", required_unless_present = "manifest")]
+    bundle: Option<PathBuf>,
+    /// YAML manifest; model files remain on disk for external-data support.
+    #[arg(long, conflicts_with = "bundle")]
+    manifest: Option<PathBuf>,
+    /// Root of a staged repository, if separate from the manifest.
+    #[arg(long, requires = "manifest")]
+    artifact_root: Option<PathBuf>,
     #[arg(long, default_value = "127.0.0.1:8080")]
     bind: SocketAddr,
     #[arg(long, default_value_t = 1)]
@@ -149,7 +155,11 @@ async fn main() -> Result<()> {
         bail!("IPXML_API_KEY must contain at least 32 printable non-space ASCII characters");
     }
     let started = Instant::now();
-    let mut definition = load_bundle(&args.bundle)?;
+    let mut definition = match (&args.bundle, &args.manifest) {
+        (Some(bundle), None) => load_bundle(bundle)?,
+        (None, Some(manifest)) => load_project(manifest, args.artifact_root.as_deref())?,
+        _ => bail!("Specify one bundle or manifest"),
+    };
     let mut pool = Vec::with_capacity(args.workers);
     let first = PipelineRunner::from_entries(&definition.models, Some(args.threads))?;
     first.complete_manifest(&mut definition.app)?;

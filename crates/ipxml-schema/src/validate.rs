@@ -54,6 +54,14 @@ pub fn validate_app(app: &IpxmlApp) -> Result<(), String> {
                 if binding.name.trim().is_empty() || !names.insert(&binding.name) {
                     return Err(format!("Empty or duplicate model input in {id}"));
                 }
+                if let Some(constant) = &binding.constant {
+                    if !binding.source.is_empty() { return Err(format!("Binding {} must specify source or constant, not both", binding.name)); }
+                    let count = constant.shape.iter().try_fold(1usize, |a, b| a.checked_mul(*b));
+                    if count != Some(constant.data.len()) || constant.data.is_empty() || constant.data.iter().any(|v| !v.is_finite()) {
+                        return Err(format!("Invalid constant tensor for {}", binding.name));
+                    }
+                    continue;
+                }
                 if let Some((source, output)) = binding.source.split_once(':') {
                     if output.is_empty() || !previous.contains(source) {
                         return Err(format!("Model {id} must reference an earlier model output: {}", binding.source));
