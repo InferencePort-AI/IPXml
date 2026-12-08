@@ -1,10 +1,28 @@
 # IPXml
 
-**Package an ONNX model as a usable application.**
+**Deploy AI models with a declarative inference runtime.**
 
-IPXml is a Rust-based toolchain for turning exported machine-learning models into portable application bundles. Describe your model, input controls, tensor transformations and output presentation in a YAML-based `.ipxml` manifest. Compile once, then run the resulting bundle in a desktop interface, a local browser, or a headless script.
+IPXml is a Rust-based model execution engine and deployment toolchain. Describe models, tensor transformations, inference pipelines and outputs in a YAML-based `.ipxml` manifest, then serve the packaged model through a persistent inference API. Desktop and browser interfaces are optional consumers of the same engine.
 
-**Status: developer preview.** This repository is not a managed cloud service. Support is focused on compatible ONNX models with float32 tensor inputs; arbitrary AI models, production multitenancy and automatic text tokenization are not promised.
+**Status: developer preview.** IPXml is a single-deployment runtime designed to sit behind an infrastructure control plane. It is not yet a hosted cloud service. Current support focuses on compatible float32 ONNX models; production isolation, GPU scheduling and generative model serving remain future work.
+
+## Deploy a model with minimal configuration
+
+```yaml
+name: my-model
+model:
+  path: model.onnx
+```
+
+```sh
+cargo build --locked --release -p ipxml-engine --features server --bin ipxml-serve
+cargo build --locked --release -p ipxml-cc
+target/release/ipxml-cc cc --ipxml app.ipxml --out deployment.ipxmodel
+# Inject IPXML_API_KEY via your secret manager.
+target/release/ipxml-serve --bundle deployment.ipxmodel --workers 2 --threads 2
+```
+
+A compatible model's inputs and outputs are inferred from its graph if omitted. The server keeps ONNX sessions warm, supports concurrent independent workers, exposes authenticated prediction and metadata endpoints, and provides readiness probes for an external scheduler. [Deployment reference](docs/docs/deployment.md).
 
 ## Run a real example
 

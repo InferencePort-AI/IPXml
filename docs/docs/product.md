@@ -3,19 +3,23 @@ id: product
 title: Product and pilot
 ---
 
-# From model artifact to application
+# From model artifact to inference endpoint
 
 ## The problem
 
 A trained model is not a deliverable. A researcher or ML engineer still has to write input conversion, inference glue, a usable interface, and a distribution mechanism. Every recipient needs the same model, preprocessing and environment; a notebook alone is rarely enough.
 
-IPXml packages those application-level decisions with the model instead of asking developers to implement them separately for every demo or internal tool.
+IPXml packages inference-level decisions with the model instead of asking developers to implement a serving stack for every deployment. The priority is a configurable engine that can be run by InferencePort on demand, with application interfaces as an optional layer.
 
 ## First customer
 
-Applied ML teams and research groups that already export numerical or vision models to ONNX and need a repeatable way for colleagues, evaluators or clients to try them. The first use case is a local, single-user application or model handoff, not a public inference service.
+Applied ML teams and research groups that already export numerical or vision models to ONNX and need a repeatable way for colleagues, evaluators or clients to try them. The first target is privately routed single-model or pipeline inference replicas. The same bundles can be used in local desktop and browser applications. InferencePort should own public authentication, quotas, provisioning, billing and isolation.
 
 ## What the developer preview contains
+
+- GUI-independent Rust inference engine and authenticated persistent server.
+- Model graph inspection, raw float32 tensor endpoints and dynamic shape support.
+- Configurable warm session pools, readiness probes, stage timings and capacity backpressure.
 
 - YAML manifest, compiler and portable model bundle.
 - Rust/ONNX Runtime execution with native and loopback browser interfaces.
@@ -39,7 +43,7 @@ Python demo frameworks such as Gradio and Streamlit make building model interfac
 
 ## Pitch
 
-**IPXml turns exported AI models into portable, runnable applications.** A single declarative manifest describes the model, preprocessing, input controls and output presentation; the compiler bundles everything needed by the application into one artifact. Teams can run the same bundle locally with a desktop interface, browser interface, or command-line prediction. We are starting with compatible ONNX models and aiming to reduce the engineering work between model export and a usable demonstration or internal tool.
+**IPXml turns exported AI models into configurable inference endpoints.** A small declarative manifest specifies model inputs, preprocessing, pipelines and outputs. The same engine can serve requests on an on-demand replica or run locally through a desktop, browser or command-line interface. We are starting with compatible ONNX models and aiming to reduce the engineering work between model export and a usable demonstration or internal tool.
 
 ## Business and validation
 

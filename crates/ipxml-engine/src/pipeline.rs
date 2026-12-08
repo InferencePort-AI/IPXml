@@ -50,7 +50,7 @@ impl PipelineRunner {
         for entry in models {
             let mut builder = Session::builder()?;
             if let Some(threads) = intra_threads {
-                builder = builder.with_intra_threads(threads)?;
+                builder = builder.with_intra_threads(threads).map_err(|e| anyhow!("configure ONNX threads: {e}"))?;
             }
             let session = builder
                 .commit_from_memory(&entry.bytes)
