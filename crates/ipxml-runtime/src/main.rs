@@ -921,6 +921,7 @@ fn eval_condition_web(expr: &str, inputs: Option<&HashMap<String, InputValue>>) 
                 InputValue::NumberList(v) => {
                     scope.push(id.as_str(), v.len() as i64);
                 }
+                InputValue::ImageBytes(data) => { scope.push(id.as_str(), data.len() as i64); }
                 InputValue::Tensor { data, .. } => { scope.push(id.as_str(), data.len() as i64); }
                 InputValue::Choices(v) => {
                     scope.push(id.as_str(), v.len() as i64);

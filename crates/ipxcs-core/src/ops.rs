@@ -49,6 +49,19 @@ pub fn apply_op(tensor: Tensor, op: &OpSpec) -> Result<Tensor> {
         OpSpec::Normalize { scale, mean, std } => {
             normalize(tensor, *scale, mean.as_ref(), std.as_ref())
         }
+        OpSpec::ChannelNormalize { axis, mean, std, scale } => {
+            let axis = normalize_axis(*axis, tensor.ndim())?;
+            if mean.len() != tensor.shape()[axis] || std.len() != mean.len() ||
+                mean.iter().any(|v| !v.is_finite()) || std.iter().any(|v| !v.is_finite() || *v <= 0.0) ||
+                scale.is_some_and(|v| !v.is_finite()) {
+                return Err(anyhow!("Channel normalization parameters must match axis and have positive standard deviations"));
+            }
+            let mut data = tensor.data;
+            for (i, mut channel) in data.axis_iter_mut(Axis(axis)).enumerate() {
+                channel.mapv_inplace(|v| (v * scale.unwrap_or(1.0) - mean[i]) / std[i]);
+            }
+            Ok(Tensor::new(data))
+        }
         OpSpec::Scale { factor } => Ok(Tensor::new(tensor.data.mapv(|v| v * *factor))),
         OpSpec::Sigmoid => Ok(Tensor::new(tensor.data.mapv(|v| if v >= 0.0 { 1.0 / (1.0 + (-v).exp()) } else { let e = v.exp(); e / (1.0 + e) }))),
         OpSpec::Relu => Ok(Tensor::new(tensor.data.mapv(|v| v.max(0.0)))),

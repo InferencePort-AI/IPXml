@@ -2338,6 +2338,7 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64",
  "clap",
  "hound",
  "image",

@@ -1,8 +1,8 @@
 # IPXml
 
-**Deploy AI models with a declarative inference runtime.**
+**Replace handwritten ONNX inference adapters with YAML.**
 
-IPXml is a Rust-based model execution engine and deployment toolchain. Describe models, tensor transformations, inference pipelines and outputs in a YAML-based `.ipxml` manifest, then serve the packaged model through a persistent inference API. Desktop and browser interfaces are optional consumers of the same engine.
+IPXml is a Rust-based declarative inference language and execution engine. It is designed to express the model adapter — input conversion, preprocessing, graph composition and output decoding — without a custom Python inference script. Describe models, tensor transformations, inference pipelines and outputs in a YAML-based `.ipxml` manifest, then serve the packaged model through a persistent inference API. Desktop and browser interfaces are optional consumers of the same engine.
 
 **Status: developer preview.** IPXml is a single-deployment runtime designed to sit behind an infrastructure control plane. It is not yet a hosted cloud service. Current support focuses on compatible float32 ONNX models; production isolation, GPU scheduling and generative model serving remain future work.
 
@@ -23,6 +23,8 @@ target/release/ipxml-serve --bundle deployment.ipxmodel --workers 2 --threads 2
 ```
 
 A compatible model's inputs and outputs are inferred from its graph if omitted. The server keeps ONNX sessions warm, supports concurrent independent workers, exposes authenticated prediction and metadata endpoints, and provides readiness probes for an external scheduler. [Deployment reference](docs/docs/deployment.md).
+
+For large graphs and external weights, run directly from a staged repository using `ipxml-serve --manifest app.ipxml --artifact-root /models/snapshot`. This path does not require packaging model weights into a ZIP. See the deployment reference for per-binding transforms, constants and a split-model example.
 
 ## Run a real example
 

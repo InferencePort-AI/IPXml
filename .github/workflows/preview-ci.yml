@@ -87,3 +87,13 @@ jobs:
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true; cat "$RUNNER_TEMP/ipxml-server.log"' EXIT
           python3 scripts/smoke-server.py http://127.0.0.1:8080
+
+      - name: File-backed external weights and partitioned pipeline
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 examples/partitioned/generate.py "$RUNNER_TEMP/partitioned"
+          target/debug/ipxml-serve --manifest examples/partitioned/app.ipxml --artifact-root "$RUNNER_TEMP/partitioned" --bind 127.0.0.1:8081 > "$RUNNER_TEMP/partitioned.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; cat "$RUNNER_TEMP/partitioned.log"' EXIT
+          python3 scripts/smoke-partitioned.py http://127.0.0.1:8081

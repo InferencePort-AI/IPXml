@@ -1,0 +1,42 @@
+name: Partitioned workload estimator
+models:
+  - id: encoder
+    path: encoder/model.onnx
+    inputs:
+      - name: features
+        source: workload
+        preprocess:
+          - op: scale
+            factor: 2.0
+  - id: head
+    path: head/model.onnx
+    inputs:
+      - name: weighted
+        source: encoder:weighted
+        preprocess:
+          - op: scale
+            factor: 0.5
+      - name: bias
+        constant:
+          shape: [1]
+          data: [5.0]
+inputs:
+  - id: workload
+    label: Queue details
+    type: number_list
+    tensor:
+      shape: [1, 3]
+outputs:
+  - id: estimate
+    label: Workload estimate
+    type: number
+    model: head
+    source: minutes
+  - id: normalized
+    label: Normalized estimate
+    type: tensor
+    model: head
+    source: minutes
+    postprocess:
+      - op: l2_normalize
+        axis: -1

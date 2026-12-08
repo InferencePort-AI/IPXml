@@ -62,3 +62,46 @@ Build a deployment image or mount a trusted bundle into a generic runner image. 
 InferencePort should own the public API, identity, quotas, metering and scheduler. On deployment creation it validates the artifact, selects a machine profile, allocates an isolated replica and injects the internal bearer secret. The data plane routes inference to a ready replica and handles capacity errors using a bounded retry policy. An individual IPXml replica is not a multitenant service.
 
 Current scope is float32 ONNX inference on the installed execution provider. CUDA/TensorRT, native integer token tensors, model generation loops, continuous batching, cancellation, GPU scheduling, container image publication and fleet autoscaling require further engineering and testing.
+
+## Direct repository deployments and external weights
+
+The server can load model graphs from a staged repository without compiling a bundle. This avoids reading a large graph into an intermediate Rust byte buffer, bypasses the portable bundle's size limits, and preserves the graph directory required to resolve ONNX external weights. The file-backed path does not guarantee that the backend can fit a model in RAM or VRAM.
+
+```sh
+ipxml-serve --manifest app.ipxml --artifact-root /models/staged-snapshot
+```
+
+The artifact root must be an immutable, materialized snapshot of a trusted repository. Hugging Face's cache often uses symlinks pointing outside the snapshot; materialize/copy the files into the isolated artifact root rather than handing the runner a symlink cache. Resolve and pin revisions in the control plane. This command does not download from Hugging Face or execute repository Python.
+
+External-data resolution is delegated to ONNX Runtime. Model files may reference other files; isolate each deployment filesystem before loading customer-supplied artifacts. The manifest path check alone is not a sandbox for native model execution.
+
+## Declarative adapter composition
+
+Each model input binding can source a request input, an earlier model output or a constant tensor. Input-level transforms run first, followed by per-binding transforms; the final tensor must match the graph input. Output transforms run before serialization. For example:
+
+```yaml
+models:
+  - id: encoder
+    path: encoder/model.onnx
+    inputs:
+      - name: features
+        source: workload
+  - id: head
+    path: head/model.onnx
+    inputs:
+      - name: weighted
+        source: encoder:weighted
+        preprocess:
+          - op: scale
+            factor: 0.5
+      - name: bias
+        constant:
+          shape: [1]
+          data: [5.0]
+```
+
+See the repository's examples/partitioned fixture for the complete manifest and external-weight test. HTTP image inputs can be provided as a JSON object with a base64 field; they are decoded in memory and passed through the declared preprocessing. The API does not accept client filesystem paths.
+
+New tensor operations include sigmoid, relu, tanh, exp, log, abs, sqrt, pow, l2_normalize, slice, gather and channel_normalize. For channel normalization specify the axis explicitly (1 for NCHW, 3 for NHWC) together with mean, std and optional scale. Use this instead of guessing the channel axis.
+
+Native tokenization, exact typed integer/half tensors, generation loops, named multi-input tensor expressions, custom decode algorithms and backend-specific execution remain open work. A repository with a custom Python-only model or unsupported operator cannot be made compatible merely by naming it in YAML.

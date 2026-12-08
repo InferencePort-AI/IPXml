@@ -7,6 +7,8 @@ title: Product and pilot
 
 ## The problem
 
+The core problem is not just serving ONNX. Exported graphs expose tensors rather than application inputs and outputs. Researchers repeatedly write Python adapters to tokenize, resize, normalize, construct tensors, connect model partitions, sample and decode. IPXml aims to turn these routines into declarative model recipes, with optimized Rust execution. Universal Hugging Face compatibility is a direction, not a current guarantee.
+
 A trained model is not a deliverable. A researcher or ML engineer still has to write input conversion, inference glue, a usable interface, and a distribution mechanism. Every recipient needs the same model, preprocessing and environment; a notebook alone is rarely enough.
 
 IPXml packages inference-level decisions with the model instead of asking developers to implement a serving stack for every deployment. The priority is a configurable engine that can be run by InferencePort on demand, with application interfaces as an optional layer.
@@ -16,6 +18,9 @@ IPXml packages inference-level decisions with the model instead of asking develo
 Applied ML teams and research groups that already export numerical or vision models to ONNX and need a repeatable way for colleagues, evaluators or clients to try them. The first target is privately routed single-model or pipeline inference replicas. The same bundles can be used in local desktop and browser applications. InferencePort should own public authentication, quotas, provisioning, billing and isolation.
 
 ## What the developer preview contains
+
+- Direct file-backed loading from staged model repositories, including ONNX external-data resolution.
+- Per-input and per-binding tensor operations, literal constants, intermediate graph output routing, inline image decoding and explicit channel normalization.
 
 - GUI-independent Rust inference engine and authenticated persistent server.
 - Model graph inspection, raw float32 tensor endpoints and dynamic shape support.
@@ -43,7 +48,7 @@ Python demo frameworks such as Gradio and Streamlit make building model interfac
 
 ## Pitch
 
-**IPXml turns exported AI models into configurable inference endpoints.** A small declarative manifest specifies model inputs, preprocessing, pipelines and outputs. The same engine can serve requests on an on-demand replica or run locally through a desktop, browser or command-line interface. We are starting with compatible ONNX models and aiming to reduce the engineering work between model export and a usable demonstration or internal tool.
+**IPXml replaces handwritten ONNX model adapters with declarative inference recipes.** A small declarative manifest specifies model inputs, preprocessing, pipelines and outputs. The same engine can serve requests on an on-demand replica or run locally through a desktop, browser or command-line interface. We are starting with compatible ONNX models and aiming to reduce the engineering work between model export and a usable demonstration or internal tool.
 
 ## Business and validation
 

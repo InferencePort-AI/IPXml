@@ -4,6 +4,7 @@ use ipxml_schema::IpxmlApp;
 use ipxml_ui_core::{InputValue, OutputValue};
 use serde_json::{Value, json};
 use crate::bounded_elements;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 pub fn finite_number(text: &str) -> Option<f64> {
     text.parse::<f64>().ok().filter(|n| n.is_finite() && (*n as f32).is_finite())
@@ -24,7 +25,15 @@ pub fn parse_inputs(app: &IpxmlApp, json: &str) -> anyhow::Result<HashMap<String
     for spec in &app.inputs {
         let value = raw.get(&spec.id).with_context(|| format!("Missing input: {}", spec.id))?;
         let kind = spec.kind.trim().to_ascii_lowercase();
-        let converted = if let Some(tensor) = value.as_object() {
+        let converted = if kind == "image" && value.as_object().is_some_and(|obj| obj.contains_key("base64")) {
+            let obj = value.as_object().unwrap();
+            if obj.len() != 1 { bail!("Image input must contain only base64"); }
+            let encoded = obj["base64"].as_str().context("Expected base64 image data")?;
+            if encoded.len() > 12 * 1024 * 1024 { bail!("Encoded image exceeds limit"); }
+            let bytes = STANDARD.decode(encoded).context("Invalid base64 image")?;
+            if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 { bail!("Image exceeds byte limit or is empty"); }
+            InputValue::ImageBytes(bytes)
+        } else if let Some(tensor) = value.as_object() {
             if tensor.keys().any(|k| !matches!(k.as_str(), "shape" | "data" | "dtype")) ||
                 tensor.get("dtype").is_some_and(|v| v.as_str() != Some("float32")) {
                 bail!("Expected a float32 tensor object with shape and data");
@@ -90,6 +99,14 @@ pub fn json_outputs(outputs: HashMap<String, OutputValue>) -> anyhow::Result<Val
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn accepts_inline_images_without_filesystem_paths() {
+        let app = ipxml_schema::load_ipxml_from_str("name: Test\nmodel: {path: a.onnx}\ninputs:\n - {id: x, label: X, type: image}\n").unwrap();
+        let values = parse_inputs(&app, r#"{"x":{"base64":"AQID"}}"#).unwrap();
+        assert!(matches!(&values["x"], InputValue::ImageBytes(data) if data == &[1,2,3]));
+        assert!(parse_inputs(&app, r#"{"x":"/etc/passwd"}"#).is_err());
+        assert!(parse_inputs(&app, r#"{"x":{"base64":"???"}}"#).is_err());
+    }
     #[test]
     fn accepts_explicit_dynamic_tensor() {
         let app = ipxml_schema::load_ipxml_from_str("name: Test\nmodel: {path: a.onnx}\ninputs:\n - {id: x, label: X, type: tensor}\n").unwrap();

@@ -363,6 +363,10 @@ fn build_input_array(
             return Err(anyhow!("Text input '{}' needs an external tokenizer or a numeric tensor", spec.id));
         }
         InputValue::ImagePath(path) => image_to_array(path, spec, &shape)?,
+        InputValue::ImageBytes(bytes) => {
+            let reader = image::io::Reader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+            decode_image(reader, spec, &shape)?
+        },
         InputValue::AudioPath(path) => audio_to_array(path, &shape)?,
         InputValue::VideoPath(path) => video_to_array(path, spec, &shape)?,
     };
@@ -402,7 +406,7 @@ fn resolve_shape(
     let mut shape = tensor.and_then(|spec| spec.shape.clone()).unwrap_or_else(|| {
         model_shape.iter().map(|&d| if d > 0 { d as usize } else { 0 }).collect()
     });
-    if matches!(value, InputValue::ImagePath(_)) {
+    if matches!(value, InputValue::ImagePath(_) | InputValue::ImageBytes(_)) {
         if shape.is_empty() { return Ok(vec![1, 1, 1, 1]); }
         // Image sizing can be resolved from the file; check concrete output later.
         let concrete: Vec<_> = shape.iter().map(|&d| d.max(1)).collect();
@@ -527,6 +531,7 @@ fn eval_condition(expr: &str, inputs: &HashMap<String, InputValue>) -> bool {
             InputValue::NumberList(v) => {
                 scope.push(id.as_str(), v.len() as i64);
             }
+            InputValue::ImageBytes(data) => { scope.push(id.as_str(), data.len() as i64); }
             InputValue::Tensor { data, .. } => { scope.push(id.as_str(), data.len() as i64); }
             InputValue::Choices(v) => {
                 scope.push(id.as_str(), v.len() as i64);
@@ -539,7 +544,11 @@ fn eval_condition(expr: &str, inputs: &HashMap<String, InputValue>) -> bool {
 }
 
 fn image_to_array(path: &str, spec: &InputSpec, shape: &[usize]) -> Result<ArrayD<f32>> {
-    let mut reader = image::io::Reader::open(path)?.with_guessed_format()?;
+    let reader = image::io::Reader::open(path)?.with_guessed_format()?;
+    decode_image(reader, spec, shape)
+}
+
+fn decode_image<R: std::io::BufRead + std::io::Seek>(mut reader: image::io::Reader<R>, spec: &InputSpec, shape: &[usize]) -> Result<ArrayD<f32>> {
     let mut limits = image::io::Limits::default();
     limits.max_image_width = Some(8192);
     limits.max_image_height = Some(8192);
@@ -553,6 +562,7 @@ fn image_to_array(path: &str, spec: &InputSpec, shape: &[usize]) -> Result<Array
     // resize/crop sequence. The graph shape is validated after all transforms.
     let explicit_spatial = spec.preprocess.as_ref().is_some_and(|ops| ops.iter().any(|op| matches!(op, ipxml_schema::OpSpec::Resize { .. } | ipxml_schema::OpSpec::CenterCrop { .. })));
     let image = if explicit_spatial { image } else { resize_if_needed(image, height, width) };
+    bounded_elements(&[image.height() as usize, image.width() as usize, channels])?;
 
     let array = match channels {
         1 => image_to_grayscale(&image),

@@ -9,3 +9,5 @@ IPXml is a developer preview for **trusted local applications**. ONNX models and
 - Inputs and models are processed locally during inference; build tooling may download dependencies. No privacy or compliance certification is implied.
 
 For a potential vulnerability, use GitHub's private vulnerability reporting if enabled for this repository, or contact the maintainer privately. Do not publish exploit details or real customer data in public issues.
+
+The headless server additionally supports direct file-backed manifests. Use materialized immutable snapshots in a separately isolated filesystem: ONNX external weight references are interpreted by the native backend. Do not mount host secrets or other tenants' data. File-backed mode intentionally does not impose the ZIP model byte limit; enforce deployment storage, RAM/VRAM and execution quotas outside the process. The authenticated server is intended for a private gateway, not direct public exposure.

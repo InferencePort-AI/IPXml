@@ -32,6 +32,7 @@ pub enum InputValue {
     Choices(Vec<String>),
     Bool(bool),
     ImagePath(String),
+    ImageBytes(Vec<u8>),
     AudioPath(String),
     VideoPath(String),
 }

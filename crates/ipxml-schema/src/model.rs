@@ -225,6 +225,7 @@ pub enum OpSpec {
         mean: Option<Vec<f32>>,
         std: Option<Vec<f32>>,
     },
+    ChannelNormalize { axis: isize, mean: Vec<f32>, std: Vec<f32>, scale: Option<f32> },
     Scale {
         factor: f32,
     },
