@@ -99,6 +99,7 @@ pub enum Step {
     Constant { output: String, value: Value, dtype: DType, shape: Option<Vec<usize>> },
     Copy { source: String, output: String },
     Drop { source: String },
+    Emit { source: String, name: String },
     Infer { model: String, inputs: BTreeMap<String, String>, outputs: BTreeMap<String, String> },
     Transform { source: String, output: String, operations: Vec<OpSpec> },
     Cast { source: String, output: String, dtype: DType },
@@ -351,7 +352,7 @@ fn validate_steps(steps: &[Step], recipe: &Recipe, depth: usize, n: &mut usize) 
             }
             Step::Repeat { count, steps, .. } => { ensure!(recipe.advanced && *count > 0 && *count <= recipe.limits.steps, "Repeat requires advanced mode and bounded count"); validate_steps(steps, recipe, depth + 1, n)?; }
             Step::If { then, otherwise, .. } => { ensure!(recipe.advanced, "If requires advanced mode"); validate_steps(then, recipe, depth + 1, n)?; validate_steps(otherwise, recipe, depth + 1, n)?; }
-            Step::Drop { .. } | Step::Cast { .. } | Step::Reshape { .. } | Step::Concat { .. } | Step::Sample { .. } | Step::Binary { .. } | Step::Fill { .. } | Step::ShapeOf { .. } | Step::Slice { .. } | Step::Alias { .. } => ensure!(recipe.advanced, "Low-level operation requires advanced: true"),
+            Step::Emit { .. } | Step::Drop { .. } | Step::Cast { .. } | Step::Reshape { .. } | Step::Concat { .. } | Step::Sample { .. } | Step::Binary { .. } | Step::Fill { .. } | Step::ShapeOf { .. } | Step::Slice { .. } | Step::Alias { .. } => ensure!(recipe.advanced, "Low-level operation requires advanced: true"),
             Step::Tokenize { max_length, tokenizer, .. } => {
                 ensure!((1..=32768).contains(max_length), "Invalid tokenizer length");
                 ipxml_schema::validate_relative_path(tokenizer).map_err(anyhow::Error::msg)?;
@@ -459,6 +460,12 @@ impl RecipeRunner {
     }
 
     pub fn predict(&mut self, raw: &Value, seed: u64) -> Result<Value> {
+        self.predict_with_events(raw,seed,std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), &mut |_,_| Ok(()))
+    }
+
+    pub fn predict_with_events(&mut self, raw: &Value, seed: u64,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        event_sink: &mut dyn FnMut(&str,Value)->Result<()>) -> Result<Value> {
         let raw = raw.as_object().context("Expected object keyed by input id")?;
         ensure!(raw.len() == self.recipe.inputs.len(), "Incorrect input count");
         let mut state = HashMap::new();
@@ -468,8 +475,8 @@ impl RecipeRunner {
         }
         let started = Instant::now();
         let deadline = started + Duration::from_millis(self.recipe.limits.timeout_ms);
-        let watchdog = Deadline::new(deadline)?;
-        let mut execution = ExecutionState { remaining: self.recipe.limits.steps, deadline, run_options: watchdog.options.clone(), limit: self.recipe.limits.state_bytes, rng: StdRng::seed_from_u64(seed), timings: Vec::new() };
+        let watchdog = Deadline::new(deadline,cancelled.clone())?;
+        let mut execution = ExecutionState { remaining: self.recipe.limits.steps, deadline, run_options: watchdog.options.clone(), cancelled, event_sink, limit: self.recipe.limits.state_bytes, rng: StdRng::seed_from_u64(seed), timings: Vec::new() };
         execute(&self.recipe.pipeline, &mut self.sessions, &mut self.tokenizers, &mut state, &mut execution)?;
         let mut out = serde_json::Map::new();
         for (name, source) in &self.recipe.outputs { out.insert(name.clone(), export(get(&state,source)?)?); }
@@ -516,13 +523,20 @@ struct Deadline {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 impl Deadline {
-    fn new(deadline: Instant) -> Result<Self> {
+    fn new(deadline: Instant, cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<Self> {
         let options = std::sync::Arc::new(ort::session::RunOptions::new()?);
         let target = options.clone();
         let (tx,rx) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new().name("ipxml-deadline".into()).spawn(move || {
-            if matches!(rx.recv_timeout(deadline.saturating_duration_since(Instant::now())), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
-                let _ = target.terminate();
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() || cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = target.terminate(); break;
+                }
+                match rx.recv_timeout(remaining.min(Duration::from_millis(20))) {
+                    Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                }
             }
         })?;
         Ok(Self { options, stop: Some(tx), thread: Some(thread) })
@@ -534,12 +548,12 @@ impl Drop for Deadline {
         if let Some(thread) = self.thread.take() { let _ = thread.join(); }
     }
 }
-struct ExecutionState { remaining: usize, deadline: Instant, run_options: std::sync::Arc<ort::session::RunOptions>, limit: usize, rng: StdRng, timings: Vec<Value> }
-impl ExecutionState {
-    fn tick(&mut self) -> Result<()> { ensure!(self.remaining > 0 && Instant::now() <= self.deadline, "Recipe execution budget exceeded"); self.remaining -= 1; Ok(()) }
+struct ExecutionState<'a> { remaining: usize, deadline: Instant, run_options: std::sync::Arc<ort::session::RunOptions>, cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>, event_sink: &'a mut dyn FnMut(&str,Value)->Result<()>, limit: usize, rng: StdRng, timings: Vec<Value> }
+impl ExecutionState<'_> {
+    fn tick(&mut self) -> Result<()> { ensure!(self.remaining > 0 && Instant::now() <= self.deadline && !self.cancelled.load(std::sync::atomic::Ordering::Relaxed), "Recipe execution budget exceeded or cancelled"); self.remaining -= 1; Ok(()) }
 }
 
-fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers: &mut HashMap<String, super::tokenizer::NativeTokenizer>, state: &mut HashMap<String, Slot>, e: &mut ExecutionState) -> Result<()> {
+fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers: &mut HashMap<String, super::tokenizer::NativeTokenizer>, state: &mut HashMap<String, Slot>, e: &mut ExecutionState<'_>) -> Result<()> {
     for step in steps {
         e.tick()?;
         match step {
@@ -549,6 +563,12 @@ fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers:
                 // a variable never mutates the storage referenced by another slot.
                 let slot = match get(state,source)? { Slot::Text(s) => Slot::Text(s.clone()), Slot::Tensor(t) => Slot::Tensor(t.clone()), Slot::Bytes(b) => Slot::Bytes(b.clone()) };
                 put(state,output,slot,e.limit)?;
+            }
+            Step::Emit { source, name } => {
+                ensure!(!name.is_empty() && name.len()<=64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b==b'_' || b==b'-'), "Invalid event name");
+                let slot = get(state,source)?;
+                ensure!(slot.bytes()? <= 64*1024,"Emitted value exceeds limit");
+                (e.event_sink)(name,export(slot)?)?;
             }
             Step::Drop { source } => { ensure!(state.remove(source).is_some(), "Unknown drop source"); }
             Step::Infer { model, inputs, outputs } => {
@@ -727,7 +747,7 @@ fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers:
             Step::Repeat { count, until, steps } => { for _ in 0..*count { e.tick()?; execute(steps,sessions,tokenizers,state,e)?; if let Some(c) = until { if condition(state,c)? { break; } } } }
             Step::If { condition: c, then, otherwise } => { let chosen = if condition(state,c)? { then } else { otherwise }; execute(chosen,sessions,tokenizers,state,e)?; }
         }
-        ensure!(Instant::now() <= e.deadline, "Recipe execution deadline exceeded");
+        ensure!(Instant::now() <= e.deadline && !e.cancelled.load(std::sync::atomic::Ordering::Relaxed), "Recipe execution deadline exceeded or cancelled");
     }
     Ok(())
 }

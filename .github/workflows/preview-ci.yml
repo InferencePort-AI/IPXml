@@ -106,3 +106,14 @@ jobs:
           python3 examples/recipes/generate.py "$RUNNER_TEMP/recipes"
           cp examples/recipes/tokenizer.json "$RUNNER_TEMP/recipes/"
           python3 scripts/smoke-recipes.py "$RUNNER_TEMP/recipes"
+
+      - name: Typed recipe HTTP and streaming smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          target/debug/ipxml-serve --recipe examples/recipes/loop.yaml --artifact-root "$RUNNER_TEMP/recipes" --bind 127.0.0.1:8082 > "$RUNNER_TEMP/recipe-server.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; cat "$RUNNER_TEMP/recipe-server.log"' EXIT
+          python3 scripts/smoke-recipe-server.py http://127.0.0.1:8082
+          printf '{"initial":[9007199254740993]}' > "$RUNNER_TEMP/recipe-benchmark.json"
+          target/debug/ipxml-recipe benchmark --recipe examples/recipes/loop.yaml --artifact-root "$RUNNER_TEMP/recipes" --input "$RUNNER_TEMP/recipe-benchmark.json" --iterations 3 --warmup 1

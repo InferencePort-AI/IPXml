@@ -8,6 +8,9 @@ use ipxml_schema::IpxmlApp;
 use ipxml_engine::recipe::{Recipe, RecipeRunner, read_recipe};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
+use axum::response::sse::{Event, Sse, KeepAlive};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::convert::Infallible;
 
 #[derive(Parser)]
 #[command(name = "ipxml-serve", about = "Serve a trusted IPXml deployment using persistent ONNX sessions")]
@@ -149,6 +152,63 @@ async fn predict(State(state): State<Arc<Deployment>>, headers: HeaderMap, body:
     }
 }
 
+// Dropping the HTTP response cancels request-local graph execution.
+struct StreamReceiver {
+    rx: tokio::sync::mpsc::Receiver<Event>,
+    cancelled: Arc<AtomicBool>,
+}
+impl Drop for StreamReceiver {
+    fn drop(&mut self) { self.cancelled.store(true,Ordering::Relaxed); }
+}
+
+async fn stream_recipe(State(state): State<Arc<Deployment>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    if !authorized(&headers,&state.api_key) { return error(StatusCode::UNAUTHORIZED,"unauthorized","Valid deployment bearer token required"); }
+    if !matches!(&state.definition,Definition::Recipe(_)) { return error(StatusCode::BAD_REQUEST,"unsupported","Streaming requires a typed recipe"); }
+    let input: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => return error(StatusCode::BAD_REQUEST,"invalid_input","Expected UTF-8 JSON"),
+    };
+    let permit = match state.permits.clone().try_acquire_owned() {
+        Ok(v) => v,
+        Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE,"capacity_exhausted","No warm worker available"),
+    };
+    let (tx,rx) = tokio::sync::mpsc::channel::<Event>(32);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let receiver = StreamReceiver { rx, cancelled:cancelled.clone() };
+    let recovery = state.clone();
+    // Supervise the blocking job so a panicked worker cannot silently consume capacity.
+    let job = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let mut worker = match state.pool.lock() {
+            Ok(mut pool) => match pool.pop() { Some(w) => w, None => { state.permits.close(); return; } },
+            Err(_) => { state.permits.close(); return; }
+        };
+        let result = match &mut worker {
+            Worker::Recipe(runner) => runner.predict_with_events(&input,rand::random(),cancelled.clone(),&mut |name,value| {
+                let data = serde_json::to_string(&json!({"name":name,"value":value}))?;
+                anyhow::ensure!(data.len() <= 256*1024,"Event too large");
+                // Slow clients do not stall or accumulate unbounded events.
+                tx.try_send(Event::default().event("output").data(data)).map_err(|_| anyhow::anyhow!("Stream backpressure or disconnect"))
+            }),
+            _ => Err(anyhow::anyhow!("Invalid worker type")),
+        };
+        if let Ok(mut pool) = state.pool.lock() { pool.push(worker); } else { state.permits.close(); }
+        let event = match result {
+            Ok(value) => Event::default().event("done").data(value.to_string()),
+            Err(_) => Event::default().event("error").data("{\"error\":\"prediction_failed\"}"),
+        };
+        // Terminal delivery is bounded as well; EOF without done is an incomplete stream.
+        let _ = tx.try_send(event);
+    });
+    tokio::spawn(async move {
+        if job.await.is_err() { recovery.permits.close(); }
+    });
+    let stream = futures_util::stream::unfold(receiver,|mut receiver| async move {
+        receiver.rx.recv().await.map(|event| (Ok::<_,Infallible>(event),receiver))
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default()).into_response()
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -198,6 +258,7 @@ async fn main() -> Result<()> {
         .route("/health/ready", get(ready))
         .route("/v1/metadata", get(metadata))
         .route("/v1/predict", post(predict))
+        .route("/v1/stream", post(stream_recipe))
         .layer(DefaultBodyLimit::max(args.max_body_bytes))
         .with_state(state);
     let listener = tokio::net::TcpListener::bind(args.bind).await?;

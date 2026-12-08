@@ -112,3 +112,13 @@ Build a runtime with the cuda or tensorrt Cargo feature only on compatible infra
 Declare an input as type: bytes and supply a base64 string or an object containing base64. The image_decode step converts bounded images to float32 NCHW/NHWC RGB or grayscale arrays with explicit dimensions and resize filter; pixel values are 0–255, so scaling and normalization are explicit downstream transforms. The audio_decode step reads PCM/float WAV, mixes channels to mono and optionally performs linear resampling, producing [1,samples]. This is a waveform adapter, not a Mel/STFT processor. NMS consumes float32 XYXY boxes [N,4] and scores [N] and returns exact int64 selected row indices; it is single-class and deterministic.
 
 Recipe timeout now requests cooperative ONNX Runtime termination via RunOptions when the deadline expires. This is not a hard kernel/OS deadline. The orchestrator still needs a kill/restart policy and resource isolation.
+
+## Streaming and benchmarking
+
+An advanced recipe can emit a named intermediate value using op: emit, source and name. The authenticated POST /v1/stream endpoint returns server-sent events: output (name/value), then done (final outputs/timing) or error. A stream that closes without done is incomplete. Events are bounded and clients that cannot consume them fail rather than holding an unlimited queue. Disconnect requests cooperative graph cancellation. The same recipe works with /v1/predict, which returns only final outputs.
+
+```sh
+ipxml-recipe benchmark --recipe recipe.yaml --artifact-root /models/snapshot --input input.json --warmup 3 --iterations 30
+```
+
+Benchmark reports measured startup, mean, p50/p95/p99 latency and serial warm throughput. It excludes HTTP transport and is not a GPU or concurrent load benchmark. Use release builds and target deployment hardware for performance comparisons.

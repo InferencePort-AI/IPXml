@@ -28,6 +28,9 @@ pipeline:
         model: increment
         inputs: {x: state, step: step}
         outputs: {next: state}
+      - op: emit
+        source: state
+        name: state
   - op: if
     condition: {source: state, equals: 9007199254740995}
     then:
