@@ -1,0 +1,27 @@
+name: Isolated runtime image smoke test
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      IPXML_API_KEY: ci-test-key-not-for-production-12345678
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build CPU runtime
+        run: docker build -f deploy/Dockerfile -t ipxml-ci .
+      - name: Prepare model artifacts
+        run: |
+          python3 examples/recipes/generate.py "$RUNNER_TEMP/container-models"
+          cp examples/recipes/loop.yaml "$RUNNER_TEMP/container-models/recipe.yaml"
+          chmod -R a+rX "$RUNNER_TEMP/container-models"
+      - name: Run restricted container
+        run: |
+          set -euo pipefail
+          docker run --rm -d --name ipxml-ci --read-only --cap-drop ALL --security-opt no-new-privileges --memory 1g --cpus 2 --pids-limit 128 --tmpfs /tmp:rw,nosuid,nodev,noexec,size=32m -e IPXML_API_KEY -v "$RUNNER_TEMP/container-models:/models:ro" -p 127.0.0.1:8082:8080 ipxml-ci
+          trap 'docker logs ipxml-ci || true; docker stop ipxml-ci || true' EXIT
+          python3 scripts/smoke-recipe-server.py http://127.0.0.1:8082
+          test "$(docker exec ipxml-ci id -u)" = 65532

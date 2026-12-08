@@ -1,0 +1,14 @@
+name: Accelerator build check
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94.0
+      - name: Compile CUDA and TensorRT feature configuration
+        run: cargo check --locked -p ipxml-engine --features server,cuda,tensorrt --bin ipxml-serve

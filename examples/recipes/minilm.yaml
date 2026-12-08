@@ -1,0 +1,32 @@
+name: MiniLM sentence embeddings
+recipe_version: 1
+reclaim_unused: true
+repository:
+  id: sentence-transformers/all-MiniLM-L6-v2
+  revision: fa97f6e7cb1a59073dff9e6b13e2715cf7475ac9
+  files: [onnx/model.onnx, tokenizer.json]
+models:
+  encoder: {path: onnx/model.onnx}
+inputs:
+  text: {type: string}
+pipeline:
+  - op: tokenize
+    source: text
+    tokenizer: tokenizer.json
+    output: input_ids
+    mask: attention_mask
+    token_type_ids: token_type_ids
+    max_length: 256
+  - op: infer
+    model: encoder
+    inputs: {input_ids: input_ids, attention_mask: attention_mask, token_type_ids: token_type_ids}
+    outputs: {last_hidden_state: hidden}
+  - op: masked_mean
+    source: hidden
+    mask: attention_mask
+    output: pooled
+  - op: transform
+    source: pooled
+    output: normalized
+    operations: [{op: l2_normalize, axis: -1}]
+outputs: {embedding: normalized}

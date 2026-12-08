@@ -140,3 +140,9 @@ Diffusion recipes can build seeded normal noise, classifier-free guidance, and d
 Messages inputs accept a bounded array of system/user/assistant role and content objects. format_chat supports explicit ChatML and Llama 3 conventions, not arbitrary tokenizer_config.json Jinja templates. Set tokenization special_tokens appropriately to avoid duplicate delimiters.
 
 Advanced opt-in fuse_elementwise: true combines adjacent supported scalar operations into one in-place CPU traversal, preserving per-element operation order. It is not ONNX graph fusion or GPU kernel fusion. The reshape primitive now uses typed CPU buffers instead of JSON. Greedy sampling scans logits once; top-k sampling uses partial selection. All gains require workload-specific benchmarks.
+
+## Compatibility and isolated deployment
+
+The repository includes a pinned sentence-transformers/all-MiniLM-L6-v2 ONNX recipe and a manual Real-model parity workflow comparing tokenizer, graph, pooling and normalization with Python ONNX Runtime. Python is used only for testing. The reference workflow must pass before marking the recipe validated.
+
+The deploy/Dockerfile builds a non-root CPU runtime. The example Kubernetes deployment provides a read-only model mount/root filesystem, resource limits, startup/readiness/liveness probes, no service-account token, restricted security context and default-deny egress policy. Replace placeholder image, PVC, secret and gateway labels in your own isolated deployment namespace. A standard container is not a sufficient isolation boundary for arbitrary untrusted native model execution; use a dedicated sandbox or microVM and a trusted artifact validation process. The image smoke workflow and accelerator compile workflow are manually triggered; physical GPU tests remain separate.

@@ -1,0 +1,8 @@
+target
+.git
+node_modules
+docs/node_modules
+docs/build
+**/__pycache__
+.env
+.env.*
