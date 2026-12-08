@@ -78,6 +78,7 @@ fn dependencies(step:&Step)->(Vec<&str>,Vec<&str>) {
         Step::Decode{source,output,..}|Step::Sample{source,output,..}|Step::Stft{source,output,..}|Step::Mel{source,output,..}|Step::LogMel{source,output,..}|Step::FormatChat{source,output,..}|Step::ImageProcessor{source,output,..}|Step::PadOrTrim{source,output,..}=>(vec![source],vec![output]),
         Step::Drop{source}|Step::Emit{source,..}=>(vec![source],vec![]),
         Step::Infer{inputs,outputs,..}=>(inputs.values().map(String::as_str).collect(),outputs.values().map(String::as_str).collect()),
+        Step::BoundInfer{inputs,outputs,..}=>(inputs.values().map(String::as_str).collect(),outputs.values().map(|o|o.slot.as_str()).collect()),
         Step::Generate{initial_token,cache,inputs,attention,position,output,..}=>{
             let mut reads=vec![initial_token.as_str()];
             reads.extend(cache.values().map(|c|c.initial.as_str()));

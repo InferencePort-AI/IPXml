@@ -1,0 +1,19 @@
+name: Bound graph chain
+recipe_version: 1
+advanced: true
+reclaim_unused: true
+models:
+  a: {path: batch.onnx}
+  b: {path: batch.onnx}
+inputs:
+  x: {type: float32, shape: [1,2]}
+pipeline:
+  - op: bound_infer
+    model: a
+    inputs: {x: x}
+    outputs: {y: {slot: mid, device: cpu}}
+  - op: bound_infer
+    model: b
+    inputs: {x: mid}
+    outputs: {y: {slot: result, device: cpu}}
+outputs: {result: result}

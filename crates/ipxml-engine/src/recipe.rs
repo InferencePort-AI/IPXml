@@ -113,6 +113,8 @@ pub enum Step {
     Emit { source: String, name: String },
     Infer { model: String, inputs: BTreeMap<String, String>, outputs: BTreeMap<String, String> },
     Parallel { graphs: Vec<Invocation> },
+    /// Explicit ORT I/O binding. Outputs can remain on an accelerator.
+    BoundInfer { model: String, inputs: BTreeMap<String,String>, outputs: BTreeMap<String,BoundOutput> },
     /// Standard single-sequence cached autoregressive decoding. Model-specific
     /// prefill and initial state are expressed as preceding recipe steps.
     Generate { model: String, token_input: String, initial_token: String, logits: String,
@@ -160,6 +162,12 @@ pub struct Invocation {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CacheBinding { pub initial: String, pub present: String }
+#[derive(Debug,Clone,Deserialize,Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoundOutput { pub slot:String, #[serde(default)] pub device:OutputDevice, pub device_id:Option<i32> }
+#[derive(Debug,Clone,Copy,Default,Deserialize,Serialize)]
+#[serde(rename_all="snake_case")]
+pub enum OutputDevice { #[default] Cpu, Cuda }
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttentionBinding { pub input: String, pub initial: String }
@@ -193,7 +201,7 @@ pub struct Condition { pub source: String, pub equals: i64 }
 
 /// Native typed, request-local values. Graph outputs are retained as native ORT
 /// values until an operation actually requires CPU materialization.
-enum Slot { Tensor(std::sync::Arc<DynValue>), Text(String), Bytes(std::sync::Arc<Vec<u8>>), Messages(std::sync::Arc<Vec<super::processors::Message>>) }
+enum Slot { Tensor(std::sync::Arc<DynValue>), DeviceTensor(std::sync::Arc<DynValue>), Text(String), Bytes(std::sync::Arc<Vec<u8>>), Messages(std::sync::Arc<Vec<super::processors::Message>>) }
 
 impl Slot {
     fn native(value: DynValue) -> Self { Self::Tensor(std::sync::Arc::new(value)) }
@@ -202,7 +210,7 @@ impl Slot {
             Self::Text(s) => Ok(s.len()),
             Self::Bytes(b) => Ok(b.len()),
             Self::Messages(m) => Ok(m.iter().map(|m|m.role.len()+m.content.len()).sum()),
-            Self::Tensor(t) => {
+            Self::Tensor(t) | Self::DeviceTensor(t) => {
                 use ort::value::ValueType;
                 let ValueType::Tensor { shape, .. } = t.dtype() else { bail!("Only dense tensors are supported") };
                 let n = dims(shape)?;
@@ -211,7 +219,10 @@ impl Slot {
             }
         }
     }
-    fn tensor(&self) -> Result<&DynValue> { match self { Self::Tensor(t) => Ok(t), _ => bail!("Expected tensor") } }
+    fn tensor(&self) -> Result<&DynValue> { match self { Self::Tensor(t) | Self::DeviceTensor(t) => Ok(t), _ => bail!("Expected tensor") } }
+    fn cpu_tensor(&self)->Result<&DynValue> {
+        match self {Self::Tensor(t)=>Ok(t),Self::DeviceTensor(_)=>bail!("Device tensor requires an explicit CPU-bound graph output before host operations"),_=>bail!("Expected tensor")}
+    }
     fn text(&self) -> Result<&str> { match self { Self::Text(s) => Ok(s), _ => bail!("Expected text") } }
     fn binary(&self) -> Result<&[u8]> { match self { Self::Bytes(b) => Ok(b.as_slice()), _ => bail!("Expected bytes") } }
 }
@@ -291,6 +302,7 @@ fn export(slot: &Slot) -> Result<Value> {
     let t = match slot {
         Slot::Text(s) => return Ok(json!(s)),
         Slot::Bytes(_) | Slot::Messages(_) => bail!("Non-tensor input must be explicitly processed before export"),
+        Slot::DeviceTensor(_) => bail!("Device-resident tensor must be transferred to CPU before export"),
         Slot::Tensor(t) => t
     };
     ensure!(slot.bytes()? <= 64 * 1024 * 1024,"Tensor too large for JSON export; retain it in native state");
@@ -330,7 +342,7 @@ fn put(state: &mut HashMap<String, Slot>, name: &str, slot: Slot, limit: usize) 
     ensure!(!name.is_empty() && name.len() <= 128, "Invalid slot name");
     let mut seen = HashSet::new();
     let total = std::iter::once(&slot).chain(state.iter().filter(|(k,_)| k.as_str()!=name).map(|(_,v)|v)).try_fold(0usize, |a,v| {
-        let id = match v { Slot::Tensor(t)=>Some(std::sync::Arc::as_ptr(t) as usize), Slot::Bytes(b)=>Some(std::sync::Arc::as_ptr(b) as usize), Slot::Messages(m)=>Some(std::sync::Arc::as_ptr(m) as usize), Slot::Text(_)=>None };
+        let id = match v { Slot::Tensor(t)|Slot::DeviceTensor(t)=>Some(std::sync::Arc::as_ptr(t) as usize), Slot::Bytes(b)=>Some(std::sync::Arc::as_ptr(b) as usize), Slot::Messages(m)=>Some(std::sync::Arc::as_ptr(m) as usize), Slot::Text(_)=>None };
         if id.is_some_and(|id| !seen.insert(id)) { return Ok(a); }
         a.checked_add(v.bytes()?).context("State byte overflow")
     })?;
@@ -339,7 +351,7 @@ fn put(state: &mut HashMap<String, Slot>, name: &str, slot: Slot, limit: usize) 
     Ok(())
 }
 fn float_array(slot: &Slot) -> Result<ArrayD<f32>> {
-    let t = slot.tensor()?;
+    let t = slot.cpu_tensor()?;
     let (shape, data) = t.try_extract_tensor::<f32>().context("Operation requires float32; use explicit cast")?;
     ensure!(dims(shape)? <= crate::MAX_TENSOR_ELEMENTS,"CPU materialization limit");
     let shape = shape.iter().map(|&x| x as usize).collect::<Vec<_>>();
@@ -351,7 +363,7 @@ fn from_float(data: ArrayD<f32>) -> Result<Slot> {
     Ok(Slot::native(Tensor::from_array(data)?.into_dyn()))
 }
 fn int_scalar(slot: &Slot) -> Result<i64> {
-    let (_, data) = slot.tensor()?.try_extract_tensor::<i64>().context("Condition requires int64")?;
+    let (_, data) = slot.cpu_tensor()?.try_extract_tensor::<i64>().context("Condition requires int64")?;
     ensure!(data.len() == 1, "Condition requires one element");
     Ok(data[0])
 }
@@ -417,6 +429,21 @@ fn validate_steps(steps: &[Step], recipe: &Recipe, depth: usize, n: &mut usize) 
             Step::Infer { model, inputs, outputs } => {
                 ensure!(recipe.models.contains_key(model) && !inputs.is_empty() && !outputs.is_empty(), "Invalid graph invocation");
                 ensure!(outputs.values().collect::<HashSet<_>>().len() == outputs.len(), "Duplicate graph output slots");
+            }
+            Step::BoundInfer{model,inputs,outputs}=>{
+                ensure!(recipe.advanced&&recipe.models.contains_key(model)&&!inputs.is_empty()&&!outputs.is_empty(),"Bound inference requires advanced mode and a declared graph");
+                let mut seen=HashSet::new();
+                let opts=recipe.models[model].execution.as_ref();
+                for out in outputs.values(){
+                    ensure!(seen.insert(&out.slot),"Duplicate bound output slot");
+                    match out.device{
+                        OutputDevice::Cpu=>ensure!(out.device_id.unwrap_or(0)==0,"CPU device id must be zero"),
+                        OutputDevice::Cuda=>{
+                            ensure!(opts.is_some_and(|o|matches!(o.provider,Some(Provider::Cuda|Provider::Tensorrt))&&o.device_id.unwrap_or(0)==out.device_id.unwrap_or(0)),"CUDA binding must match the graph execution device");
+                            ensure!(cfg!(feature="cuda"),"Runtime lacks CUDA support");
+                        }
+                    }
+                }
             }
             Step::Generate { model, token_input, logits, cache, inputs, attention, position, max_new_tokens, eos, .. } => {
                 ensure!(recipe.models.contains_key(model) && (1..=2048).contains(max_new_tokens) && *max_new_tokens<=recipe.limits.steps,"Invalid generation model or token limit");
@@ -621,6 +648,9 @@ fn verify_invocations(steps: &[Step], sessions: &BTreeMap<String, Session>) -> R
                 ensure!(inputs.len() == s.inputs().len() && s.inputs().iter().all(|i| inputs.contains_key(i.name())), "Graph {model} input names do not match signature");
                 ensure!(outputs.keys().all(|name| s.outputs().iter().any(|o| o.name() == name)), "Graph {model} has unknown output");
             }
+            Step::BoundInfer{model,inputs,outputs}=>{
+                verify_invocations(&[Step::Infer{model:model.clone(),inputs:inputs.clone(),outputs:outputs.iter().map(|(k,v)|(k.clone(),v.slot.clone())).collect()}],sessions)?;
+            }
             Step::Generate { model,token_input,logits,cache,inputs,attention,position,.. } => {
                 let mut bindings=inputs.clone();
                 bindings.insert(token_input.clone(),String::new());
@@ -690,7 +720,7 @@ fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers:
             Step::Copy { source, output } | Step::Alias { source, output } => {
                 // Native immutable values can be aliased without a host copy. Rebinding
                 // a variable never mutates the storage referenced by another slot.
-                let slot = match get(state,source)? { Slot::Text(s) => Slot::Text(s.clone()), Slot::Tensor(t) => Slot::Tensor(t.clone()), Slot::Bytes(b) => Slot::Bytes(b.clone()), Slot::Messages(m)=>Slot::Messages(m.clone()) };
+                let slot = match get(state,source)? { Slot::Text(s) => Slot::Text(s.clone()), Slot::Tensor(t) => Slot::Tensor(t.clone()), Slot::DeviceTensor(t)=>Slot::DeviceTensor(t.clone()), Slot::Bytes(b) => Slot::Bytes(b.clone()), Slot::Messages(m)=>Slot::Messages(m.clone()) };
                 put(state,output,slot,e.limit)?;
             }
             Step::Emit { source, name } => {
@@ -715,14 +745,39 @@ fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers:
                 for (dest, value) in selected { put(state,dest,value,e.limit)?; }
                 e.timings.push(json!({"model":model,"ms":now.elapsed().as_secs_f64()*1000.0}));
             }
+            Step::BoundInfer{model,inputs,outputs}=>{
+                use ort::memory::{AllocationDevice,AllocatorType,MemoryInfo,MemoryType};
+                let session=sessions.get_mut(model).context("Missing bound graph")?;
+                let mut binding=session.create_binding()?;
+                for (name,src) in inputs {binding.bind_input(name.as_str(),get(state,src)?.tensor()?)?;}
+                // Explicit output placement; ORT owns allocation and transfers.
+                // A fresh binding is used on every invocation to prevent mutable
+                // output storage from being shared with an earlier recipe slot.
+                for (name,out) in outputs{
+                    let device=match out.device{OutputDevice::Cpu=>AllocationDevice::CPU,OutputDevice::Cuda=>AllocationDevice::CUDA};
+                    let memory=MemoryInfo::new(device,out.device_id.unwrap_or(0),AllocatorType::Device,MemoryType::Default)?;
+                    binding.bind_output_to_device(name.as_str(),&memory)?;
+                }
+                let started=Instant::now();
+                let mut result=session.run_binding_with_options(&binding,&*e.run_options)?;
+                let mut selected=Vec::new();
+                for (name,out) in outputs{
+                    let value=result.remove(name.as_str()).context("Missing bound graph output")?;
+                    let slot=match out.device{OutputDevice::Cpu=>Slot::native(value),OutputDevice::Cuda=>Slot::DeviceTensor(std::sync::Arc::new(value))};
+                    selected.push((&out.slot,slot));
+                }
+                drop(result);drop(binding);
+                for (name,slot) in selected {put(state,name,slot,e.limit)?;}
+                e.timings.push(json!({"model":model,"ms":started.elapsed().as_secs_f64()*1000.0,"io_binding":true}));
+            }
             Step::Generate { model,token_input,initial_token,logits,cache,inputs,attention,position,max_new_tokens,eos,output,temperature,top_k,top_p,emit } => {
-                let mut token=get(state,initial_token)?.tensor()?.try_extract_tensor::<i64>()?.1.to_vec();
+                let mut token=get(state,initial_token)?.cpu_tensor()?.try_extract_tensor::<i64>()?.1.to_vec();
                 ensure!(token.len()==1,"Initial decoder token must contain one int64 value");
                 let mut cache_values=cache.iter().map(|(name,c)|{
-                    match get(state,&c.initial)? { Slot::Tensor(v)=>Ok((name.clone(),v.clone())),_=>bail!("Cache must be a tensor") }
+                    match get(state,&c.initial)? { Slot::Tensor(v)|Slot::DeviceTensor(v)=>Ok((name.clone(),v.clone())),_=>bail!("Cache must be a tensor") }
                 }).collect::<Result<BTreeMap<_,_>>>()?;
                 let mut mask=attention.as_ref().map(|a|->Result<Vec<i64>>{
-                    let (shape,data)=get(state,&a.initial)?.tensor()?.try_extract_tensor::<i64>()?;
+                    let (shape,data)=get(state,&a.initial)?.cpu_tensor()?.try_extract_tensor::<i64>()?;
                     ensure!(shape.len()==2 && shape[0]==1 && data.len()<=32768 && data.iter().all(|v|*v==0||*v==1),"Expected [1,sequence] int64 attention mask");
                     Ok(data.to_vec())
                 }).transpose()?;
@@ -851,7 +906,7 @@ fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers:
             }
             Step::Reshape { source, output, shape } => {
                 let n=check_shape(shape)?;
-                let t=get(state,source)?.tensor()?;
+                let t=get(state,source)?.cpu_tensor()?;
                 macro_rules! reshape { ($ty:ty)=>{{
                     let (_,data)=t.try_extract_tensor::<$ty>()?;
                     ensure!(data.len()==n,"Reshape element count mismatch");
@@ -872,10 +927,10 @@ fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers:
             Step::Concat { sources, output, axis } => {
                 ensure!(!sources.is_empty() && sources.len() <= 32, "Invalid concat sources");
                 // Exact int64 concatenation along axis 1 supports token accumulation.
-                let first = get(state,&sources[0])?.tensor()?;
+                let first = get(state,&sources[0])?.cpu_tensor()?;
                 let slot = if first.try_extract_tensor::<i64>().is_ok() {
                     let arrays = sources.iter().map(|s| {
-                        let (shape,data) = get(state,s)?.tensor()?.try_extract_tensor::<i64>()?;
+                        let (shape,data) = get(state,s)?.cpu_tensor()?.try_extract_tensor::<i64>()?;
                         ensure!(dims(shape)?<=crate::MAX_TENSOR_ELEMENTS,"CPU concat limit");
                         Ok(ArrayD::from_shape_vec(IxDyn(&shape.iter().map(|&x| x as usize).collect::<Vec<_>>()),data.to_vec())?)
                     }).collect::<Result<Vec<_>>>()?;
@@ -917,7 +972,7 @@ fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers:
                 put(state,output,Slot::native(Tensor::from_array((vec![dims.len()],dims))?.into_dyn()),e.limit)?;
             }
             Step::Slice { source, output, axis, start, end } => {
-                let t = get(state,source)?.tensor()?;
+                let t = get(state,source)?.cpu_tensor()?;
                 macro_rules! slice { ($ty:ty) => {{
                     let (shape,data) = t.try_extract_tensor::<$ty>()?;
                     ensure!(dims(shape)?<=crate::MAX_TENSOR_ELEMENTS,"CPU slice limit");
@@ -956,7 +1011,7 @@ fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers:
             Step::MaskedMean { source, mask, output } => {
                 let x = float_array(get(state,source)?)?;
                 ensure!(x.ndim() == 3, "Masked mean expects [batch, tokens, hidden]");
-                let (shape, m) = get(state,mask)?.tensor()?.try_extract_tensor::<i64>()?;
+                let (shape, m) = get(state,mask)?.cpu_tensor()?.try_extract_tensor::<i64>()?;
                 let (b,t,h) = (x.shape()[0],x.shape()[1],x.shape()[2]);
                 ensure!(shape.to_vec() == vec![b as i64,t as i64] && m.iter().all(|&v| v==0 || v==1), "Invalid attention mask");
                 let mut pooled = ArrayD::<f32>::zeros(IxDyn(&[b,h]));
@@ -1050,7 +1105,7 @@ fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers:
                 if let Some(dest) = token_type_ids { put(state,dest,Slot::native(Tensor::from_array((vec![1,n],encoded.types))?.into_dyn()),e.limit)?; }
             }
             Step::Decode { source, tokenizer, output } => {
-                let (_,ids) = get(state,source)?.tensor()?.try_extract_tensor::<i64>()?;
+                let (_,ids) = get(state,source)?.cpu_tensor()?.try_extract_tensor::<i64>()?;
                 let text = tokenizers[tokenizer].decode(ids)?;
                 put(state,output,Slot::Text(text),e.limit)?;
             }

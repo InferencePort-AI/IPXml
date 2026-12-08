@@ -6,6 +6,9 @@ def predict(recipe,body):
     p=root/"advanced-input.json";p.write_text(json.dumps(body))
     return json.loads(subprocess.check_output([str(cli),"predict","--recipe",str(examples/recipe),"--artifact-root",str(root),"--input",str(p)]))
 assert predict("generate-cached.yaml",{"initial":[1]})["outputs"]["tokens"]["data"]==[1,1,1,2]
+bound=predict("bound.yaml",{"x":[2,-3]})
+assert bound["outputs"]["result"]["data"]==[2.0,-3.0],bound
+assert all(s["io_binding"] for s in bound["timing"]["stages"]),bound
 p=predict("parallel.yaml",{"x":[2,-3]})
 assert p["outputs"]["result"]["data"]==[9.0,0.0],p
 assert all(s["parallel"] for s in p["timing"]["stages"]),p
