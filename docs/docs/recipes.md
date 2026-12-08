@@ -138,3 +138,5 @@ The speech path exposes stft (periodic Hann, radix-2 FFT, power spectrum, option
 Diffusion recipes can build seeded normal noise, classifier-free guidance, and deterministic DDIM eta=0 steps with explicit cumulative alpha values and epsilon/sample/v_prediction modes. Other scheduler families and full diffusion workflows are not yet built in.
 
 Messages inputs accept a bounded array of system/user/assistant role and content objects. format_chat supports explicit ChatML and Llama 3 conventions, not arbitrary tokenizer_config.json Jinja templates. Set tokenization special_tokens appropriately to avoid duplicate delimiters.
+
+Advanced opt-in fuse_elementwise: true combines adjacent supported scalar operations into one in-place CPU traversal, preserving per-element operation order. It is not ONNX graph fusion or GPU kernel fusion. The reshape primitive now uses typed CPU buffers instead of JSON. Greedy sampling scans logits once; top-k sampling uses partial selection. All gains require workload-specific benchmarks.

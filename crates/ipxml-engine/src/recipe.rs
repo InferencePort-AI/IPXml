@@ -36,6 +36,9 @@ pub struct Recipe {
     /// Explicit opt-in for stateless single-graph automatic batching.
     #[serde(default)]
     pub batchable: bool,
+    /// Fuse consecutive scalar elementwise operations without reordering arithmetic.
+    #[serde(default)]
+    pub fuse_elementwise: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -399,6 +402,7 @@ impl Recipe {
         validate_steps(&self.pipeline, self, 0, &mut n)?;
         super::plan::compile(self)?;
         if self.batchable { super::batch::validate(self)?; }
+        ensure!(self.advanced||!self.fuse_elementwise,"Elementwise fusion requires advanced mode");
         Ok(())
     }
 }
@@ -574,7 +578,7 @@ impl RecipeRunner {
         let started = Instant::now();
         let deadline = started + Duration::from_millis(self.recipe.limits.timeout_ms);
         let watchdog = Deadline::new(deadline,cancelled.clone())?;
-        let mut execution = ExecutionState { remaining: self.recipe.limits.steps, deadline, run_options: watchdog.options.clone(), cancelled, event_sink, limit: self.recipe.limits.state_bytes, rng: StdRng::seed_from_u64(seed), timings: Vec::new() };
+        let mut execution = ExecutionState { remaining: self.recipe.limits.steps, deadline, run_options: watchdog.options.clone(), cancelled, event_sink, fuse: self.recipe.fuse_elementwise, limit: self.recipe.limits.state_bytes, rng: StdRng::seed_from_u64(seed), timings: Vec::new() };
         if self.recipe.reclaim_unused {
             for (step,live) in self.recipe.pipeline.iter().zip(&self.plan.live_after) {
                 execute(std::slice::from_ref(step), &mut self.sessions, &mut self.tokenizers, &mut state, &mut execution)?;
@@ -667,7 +671,7 @@ impl Drop for Deadline {
         if let Some(thread) = self.thread.take() { let _ = thread.join(); }
     }
 }
-struct ExecutionState<'a> { remaining: usize, deadline: Instant, run_options: std::sync::Arc<ort::session::RunOptions>, cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>, event_sink: &'a mut dyn FnMut(&str,Value)->Result<()>, limit: usize, rng: StdRng, timings: Vec<Value> }
+struct ExecutionState<'a> { remaining: usize, deadline: Instant, run_options: std::sync::Arc<ort::session::RunOptions>, cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>, event_sink: &'a mut dyn FnMut(&str,Value)->Result<()>, fuse: bool, limit: usize, rng: StdRng, timings: Vec<Value> }
 impl ExecutionState<'_> {
     fn tick(&mut self) -> Result<()> { ensure!(self.remaining > 0 && Instant::now() <= self.deadline && !self.cancelled.load(std::sync::atomic::Ordering::Relaxed), "Recipe execution budget exceeded or cancelled"); self.remaining -= 1; Ok(()) }
 }
@@ -808,7 +812,20 @@ fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers:
             }
             Step::Transform { source, output, operations } => {
                 let mut tensor = CoreTensor::new(float_array(get(state,source)?)?);
-                for op in operations { tensor = apply_ops(tensor, std::slice::from_ref(op))?; check_shape(tensor.shape())?; }
+                let mut i=0;
+                while i<operations.len(){
+                    if e.fuse && scalar_op(&operations[i]).is_some(){
+                        let mut ops=Vec::new();
+                        while i<operations.len(){
+                            let Some(op)=scalar_op(&operations[i]) else{break};
+                            ops.push(op);i+=1;
+                        }
+                        tensor.data.mapv_inplace(|mut v|{for op in &ops{v=op.apply(v);}v});
+                    }else{
+                        tensor=apply_ops(tensor,std::slice::from_ref(&operations[i]))?;
+                        check_shape(tensor.shape())?;i+=1;
+                    }
+                }
                 put(state,output,from_float(tensor.into_data())?,e.limit)?;
             }
             Step::Cast { source, output, dtype } => {
@@ -827,10 +844,24 @@ fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers:
                 put(state,output,make_tensor(*dtype,&v,None)?,e.limit)?;
             }
             Step::Reshape { source, output, shape } => {
-                let mut v = export(get(state,source)?)?;
-                let dtype = serde_json::from_value(v["dtype"].clone())?;
-                v["shape"] = json!(shape);
-                put(state,output,make_tensor(dtype,&v,None)?,e.limit)?;
+                let n=check_shape(shape)?;
+                let t=get(state,source)?.tensor()?;
+                macro_rules! reshape { ($ty:ty)=>{{
+                    let (_,data)=t.try_extract_tensor::<$ty>()?;
+                    ensure!(data.len()==n,"Reshape element count mismatch");
+                    Slot::native(Tensor::from_array((shape.clone(),data.to_vec()))?.into_dyn())
+                }}; }
+                let slot=if t.try_extract_tensor::<f32>().is_ok(){reshape!(f32)}
+                else if t.try_extract_tensor::<f64>().is_ok(){reshape!(f64)}
+                else if t.try_extract_tensor::<half::f16>().is_ok(){reshape!(half::f16)}
+                else if t.try_extract_tensor::<half::bf16>().is_ok(){reshape!(half::bf16)}
+                else if t.try_extract_tensor::<i64>().is_ok(){reshape!(i64)}
+                else if t.try_extract_tensor::<i32>().is_ok(){reshape!(i32)}
+                else if t.try_extract_tensor::<i8>().is_ok(){reshape!(i8)}
+                else if t.try_extract_tensor::<u8>().is_ok(){reshape!(u8)}
+                else if t.try_extract_tensor::<bool>().is_ok(){reshape!(bool)}
+                else{bail!("Unsupported reshape tensor type")};
+                put(state,output,slot,e.limit)?;
             }
             Step::Concat { sources, output, axis } => {
                 ensure!(!sources.is_empty() && sources.len() <= 32, "Invalid concat sources");
@@ -839,7 +870,7 @@ fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers:
                 let slot = if first.try_extract_tensor::<i64>().is_ok() {
                     let arrays = sources.iter().map(|s| {
                         let (shape,data) = get(state,s)?.tensor()?.try_extract_tensor::<i64>()?;
-                        dims(shape)?;
+                        ensure!(dims(shape)?<=crate::MAX_TENSOR_ELEMENTS,"CPU concat limit");
                         Ok(ArrayD::from_shape_vec(IxDyn(&shape.iter().map(|&x| x as usize).collect::<Vec<_>>()),data.to_vec())?)
                     }).collect::<Result<Vec<_>>>()?;
                     ensure!(*axis < arrays[0].ndim(), "Concat axis out of bounds");
@@ -862,10 +893,15 @@ fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers:
                 macro_rules! fill { ($ty:ty, $v:expr) => {{ let v: $ty = $v; Slot::native(Tensor::from_array((shape.clone(),vec![v;n]))?.into_dyn()) }}; }
                 let slot = match dtype {
                     DType::Float32 => { let v = value.as_f64().context("Expected number")? as f32; ensure!(v.is_finite(),"Non-finite fill"); fill!(f32,v) }
+                    DType::Float64 => { let v=value.as_f64().context("Expected number")?; ensure!(v.is_finite(),"Non-finite fill");fill!(f64,v) }
+                    DType::Float16 => { let v=half::f16::from_f64(value.as_f64().context("Expected number")?);ensure!(v.is_finite(),"Non-finite fill");fill!(half::f16,v) }
+                    DType::Bfloat16 => { let v=half::bf16::from_f64(value.as_f64().context("Expected number")?);ensure!(v.is_finite(),"Non-finite fill");fill!(half::bf16,v) }
+                    DType::Int8 => fill!(i8,i8::try_from(value.as_i64().context("Expected int8")?)?),
+                    DType::Uint8 => fill!(u8,u8::try_from(value.as_u64().context("Expected uint8")?)?),
                     DType::Int64 => fill!(i64,value.as_i64().context("Expected int64")?),
                     DType::Int32 => fill!(i32,i32::try_from(value.as_i64().context("Expected int32")?)?),
                     DType::Bool => fill!(bool,value.as_bool().context("Expected bool")?),
-                    _ => bail!("Fill supports float32, int64, int32, bool"),
+                    _ => bail!("Fill supports numeric tensors"),
                 };
                 put(state,output,slot,e.limit)?;
             }
@@ -878,7 +914,7 @@ fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers:
                 let t = get(state,source)?.tensor()?;
                 macro_rules! slice { ($ty:ty) => {{
                     let (shape,data) = t.try_extract_tensor::<$ty>()?;
-                    dims(shape)?;
+                    ensure!(dims(shape)?<=crate::MAX_TENSOR_ELEMENTS,"CPU slice limit");
                     let shape = shape.iter().map(|&x| x as usize).collect::<Vec<_>>();
                     ensure!(*axis < shape.len() && start <= end && *end <= shape[*axis],"Invalid slice");
                     let arr = ArrayD::from_shape_vec(IxDyn(&shape),data.to_vec())?;
@@ -1018,10 +1054,18 @@ fn sample(logits: &[f32], temperature: f32, top_k: Option<usize>, top_p: Option<
     ensure!(temperature.is_finite() && temperature >= 0.0, "Invalid temperature");
     if let Some(p) = top_p { ensure!(p.is_finite() && p > 0.0 && p <= 1.0, "Invalid top_p"); }
     if let Some(k) = top_k { ensure!(k > 0 && k <= logits.len(), "Invalid top_k"); }
-    let mut ranked = logits.iter().copied().enumerate().collect::<Vec<_>>();
-    ranked.sort_by(|a,b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    if temperature == 0.0 { return Ok(ranked[0].0); }
-    ranked.truncate(top_k.unwrap_or(ranked.len()));
+    ensure!(!logits.is_empty()&&logits.iter().all(|v|v.is_finite()),"Invalid logits");
+    if temperature==0.0 {
+        let mut best=0;
+        for i in 1..logits.len(){if logits[i]>logits[best]{best=i;}}
+        return Ok(best);
+    }
+    let mut ranked=logits.iter().copied().enumerate().collect::<Vec<_>>();
+    let cmp=|a:&(usize,f32),b:&(usize,f32)|b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+    if let Some(k)=top_k {
+        if k<ranked.len(){ranked.select_nth_unstable_by(k,cmp);ranked.truncate(k);}
+    }
+    ranked.sort_unstable_by(cmp);
     let max = ranked[0].1 as f64;
     let mut weights = ranked.iter().map(|(_,v)| ((*v as f64-max)/temperature as f64).exp()).collect::<Vec<_>>();
     if let Some(p) = top_p {
@@ -1044,4 +1088,24 @@ fn verify_tokenizer_files(steps: &[Step], files: &HashSet<&String>) -> Result<()
         }
     }
     Ok(())
+}
+
+#[derive(Clone,Copy)]
+enum ScalarOp { Add(f32),Sub(f32),Mul(f32),Div(f32),Relu,Abs }
+impl ScalarOp {
+    fn apply(self,x:f32)->f32 {
+        match self{Self::Add(v)=>x+v,Self::Sub(v)=>x-v,Self::Mul(v)=>x*v,Self::Div(v)=>x/v,Self::Relu=>x.max(0.),Self::Abs=>x.abs()}
+    }
+}
+fn scalar_op(op:&OpSpec)->Option<ScalarOp>{
+    match op{
+        OpSpec::Scale{factor}=>Some(ScalarOp::Mul(*factor)),
+        OpSpec::Add{value:Some(v),tensor:None}=>Some(ScalarOp::Add(*v)),
+        OpSpec::Sub{value:Some(v),tensor:None}=>Some(ScalarOp::Sub(*v)),
+        OpSpec::Mul{value:Some(v),tensor:None}=>Some(ScalarOp::Mul(*v)),
+        OpSpec::Div{value:Some(v),tensor:None}=>Some(ScalarOp::Div(*v)),
+        OpSpec::Relu=>Some(ScalarOp::Relu),
+        OpSpec::Abs=>Some(ScalarOp::Abs),
+        _=>None,
+    }
 }

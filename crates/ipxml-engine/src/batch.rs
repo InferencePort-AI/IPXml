@@ -39,6 +39,7 @@ pub fn merge(recipe:&Recipe, requests:&[Value])->Result<Value> {
                 t.get("data").and_then(Value::as_array).context("Missing data")?
             } else {v.as_array().context("Expected flat array or tensor object")?};
             ensure!(items.len()==size,"Batch element count mismatch");
+            ensure!(items.iter().all(|v|valid_number(input.dtype,v)),"Invalid batch input dtype");
             data.extend(items.iter().cloned());
         }
         let mut dims=shape.clone();dims[0]=requests.len();
@@ -62,4 +63,19 @@ pub fn split(response:Value,n:usize)->Result<Vec<Value>> {
         }
     }
     Ok(rows.into_iter().map(|row|json!({"outputs":row,"timing":response["timing"],"batch_size":n})).collect())
+}
+
+fn valid_number(dtype:DType,v:&Value)->bool{
+    match dtype{
+        DType::Float32=>v.as_f64().is_some_and(|x|(x as f32).is_finite()),
+        DType::Float64=>v.as_f64().is_some_and(f64::is_finite),
+        DType::Float16=>v.as_f64().is_some_and(|x|half::f16::from_f64(x).is_finite()),
+        DType::Bfloat16=>v.as_f64().is_some_and(|x|half::bf16::from_f64(x).is_finite()),
+        DType::Int64=>v.as_i64().is_some(),
+        DType::Int32=>v.as_i64().is_some_and(|x|i32::try_from(x).is_ok()),
+        DType::Int8=>v.as_i64().is_some_and(|x|i8::try_from(x).is_ok()),
+        DType::Uint8=>v.as_u64().is_some_and(|x|u8::try_from(x).is_ok()),
+        DType::Bool=>v.is_boolean(),
+        _=>false,
+    }
 }

@@ -39,14 +39,14 @@ fn analyze(steps:&[Step],defined:&mut HashSet<String>,count:&mut usize)->Result<
     for step in steps {
         *count+=1;
         match step {
-            Step::Repeat{steps,until,..}=>{
+            Step::Repeat{steps,until,count:iterations}=>{
                 let mut body=defined.clone();
                 analyze(steps,&mut body,count)?;
                 if let Some(c)=until { ensure!(body.contains(&c.source),"Undefined loop condition {}",c.source); }
                 // The loop executes at least once, but an input needed at the start
                 // of iteration 2 must still exist at the end of iteration 1.
                 let mut second=body.clone(); let mut ignored=0;
-                analyze(steps,&mut second,&mut ignored)?;
+                if *iterations>1 {analyze(steps,&mut second,&mut ignored)?;}
                 *defined=body;
             }
             Step::If{condition,then,otherwise}=>{

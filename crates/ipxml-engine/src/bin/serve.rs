@@ -56,6 +56,7 @@ struct Deployment {
     api_key: String,
     started: Instant,
     batch: Mutex<Option<tokio::sync::mpsc::Sender<BatchJob>>>,
+    batch_bytes: Arc<Semaphore>,
 }
 
 fn error(status: StatusCode, code: &str, message: &str) -> Response {
@@ -95,7 +96,7 @@ async fn metadata(State(state): State<Arc<Deployment>>, headers: HeaderMap) -> R
     Json(metadata).into_response()
 }
 
-struct BatchJob { input:Value, reply:tokio::sync::oneshot::Sender<Result<Value,StatusCode>> }
+struct BatchJob { input:Value, reply:tokio::sync::oneshot::Sender<Result<Value,StatusCode>>, _bytes:tokio::sync::OwnedSemaphorePermit }
 async fn batch_loop(state:Arc<Deployment>,mut rx:tokio::sync::mpsc::Receiver<BatchJob>,size:usize,wait_ms:u64) {
     while let Some(first)=rx.recv().await {
         let mut jobs=vec![first];
@@ -151,9 +152,10 @@ async fn predict(State(state): State<Arc<Deployment>>, headers: HeaderMap, body:
     let request_start = Instant::now();
     let batch=state.batch.lock().ok().and_then(|b|b.clone());
     if let Some(batch)=batch {
+        let Ok(bytes)=state.batch_bytes.clone().try_acquire_many_owned(body.len().max(1) as u32) else {return error(StatusCode::SERVICE_UNAVAILABLE,"capacity_exhausted","Batch byte budget full");};
         let input=match serde_json::from_slice::<Value>(&body){Ok(v)=>v,Err(_)=>return error(StatusCode::BAD_REQUEST,"invalid_input","Expected JSON")};
         let (reply,rx)=tokio::sync::oneshot::channel();
-        if batch.try_send(BatchJob{input,reply}).is_err(){return error(StatusCode::SERVICE_UNAVAILABLE,"capacity_exhausted","Batch queue full");}
+        if batch.try_send(BatchJob{input,reply,_bytes:bytes}).is_err(){return error(StatusCode::SERVICE_UNAVAILABLE,"capacity_exhausted","Batch queue full");}
         return match rx.await {
             Ok(Ok(mut value))=>{value["timing"]["request_ms"]=json!(request_start.elapsed().as_secs_f64()*1000.0);Json(value).into_response()},
             Ok(Err(code))=>error(code,"prediction_failed","Batch prediction failed"),
@@ -324,6 +326,7 @@ async fn main() -> Result<()> {
         api_key,
         started,
         batch:Mutex::new(None),
+        batch_bytes:Arc::new(Semaphore::new(64*1024*1024)),
     });
     if args.batch_size>1 {
         let (tx,rx)=tokio::sync::mpsc::channel(args.batch_size*2);

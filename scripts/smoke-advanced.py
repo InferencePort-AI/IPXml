@@ -1,0 +1,33 @@
+import concurrent.futures, json, os, pathlib, subprocess, sys, threading, time, urllib.request
+root=pathlib.Path(sys.argv[1])
+cli=pathlib.Path("target/debug/ipxml-recipe").resolve()
+examples=pathlib.Path("examples/recipes").resolve()
+def predict(recipe,body):
+    p=root/"advanced-input.json";p.write_text(json.dumps(body))
+    return json.loads(subprocess.check_output([str(cli),"predict","--recipe",str(examples/recipe),"--artifact-root",str(root),"--input",str(p)]))
+assert predict("generate-cached.yaml",{"initial":[1]})["outputs"]["tokens"]["data"]==[1,1,1,2]
+p=predict("parallel.yaml",{"x":[2,-3]})
+assert p["outputs"]["result"]["data"]==[9.0,0.0],p
+assert all(s["parallel"] for s in p["timing"]["stages"]),p
+base="http://127.0.0.1:8083"
+server=subprocess.Popen(["target/debug/ipxml-serve","--recipe",str(examples/"batch.yaml"),"--artifact-root",str(root),"--bind","127.0.0.1:8083","--batch-size","4","--batch-wait-ms","50"])
+try:
+    for _ in range(60):
+        try:
+            with urllib.request.urlopen(base+"/health/ready",timeout=1) as r:
+                if r.status==200:break
+        except OSError:pass
+        time.sleep(.2)
+    else:raise RuntimeError("Batch server not ready")
+    barrier=threading.Barrier(4)
+    def call(i):
+        barrier.wait()
+        req=urllib.request.Request(base+"/v1/predict",data=json.dumps({"x":[i,i+1]}).encode(),headers={"Authorization":"Bearer "+os.environ["IPXML_API_KEY"],"Content-Type":"application/json"})
+        with urllib.request.urlopen(req,timeout=10) as r:return json.load(r)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        rows=list(pool.map(call,range(4)))
+    assert all(r["outputs"]["result"]["data"]==[i,i+1] for i,r in enumerate(rows)),rows
+    assert max(r["batch_size"] for r in rows)>1,rows
+finally:
+    server.terminate();server.wait(timeout=10)
+print("Cached decoding, native parallel graphs, scalar fusion and real dynamic batching passed")

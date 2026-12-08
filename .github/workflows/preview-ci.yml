@@ -117,3 +117,6 @@ jobs:
           python3 scripts/smoke-recipe-server.py http://127.0.0.1:8082
           printf '{"initial":[9007199254740993]}' > "$RUNNER_TEMP/recipe-benchmark.json"
           target/debug/ipxml-recipe benchmark --recipe examples/recipes/loop.yaml --artifact-root "$RUNNER_TEMP/recipes" --input "$RUNNER_TEMP/recipe-benchmark.json" --iterations 3 --warmup 1
+
+      - name: Cached decoder, independent graphs and real dynamic batching
+        run: python3 scripts/smoke-advanced.py "$RUNNER_TEMP/recipes"
