@@ -1,0 +1,68 @@
+name: Developer preview checks
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Native dependencies
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libudev-dev libssl-dev libdbus-1-dev
+      - name: Test workspace
+        run: cargo test --locked --workspace
+      - name: Build CLI
+        run: cargo build --locked --bin ipxml
+      - name: Verify deterministic model fixture
+        run: |
+          python3 examples/workload/generate_model.py
+          git diff --exit-code -- examples/workload/workload.onnx
+      - name: End-to-end bundle and prediction
+        run: |
+          set -euo pipefail
+          bin=target/debug/ipxml
+          "$bin" check --ipxml examples/workload/app.ipxml
+          "$bin" cc --ipxml examples/workload/app.ipxml --out "$RUNNER_TEMP/workload.ipxmodel.import"
+          "$bin" inspect "$RUNNER_TEMP/workload.ipxmodel.import" > "$RUNNER_TEMP/manifest.json"
+          "$bin" predict "$RUNNER_TEMP/workload.ipxmodel.import" --input examples/workload/input.json > "$RUNNER_TEMP/result.json"
+          python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["estimate"] == 17.0' "$RUNNER_TEMP/result.json"
+          printf '{"workload":[20,4,6]}' > "$RUNNER_TEMP/second.json"
+          "$bin" predict "$RUNNER_TEMP/workload.ipxmodel.import" --input "$RUNNER_TEMP/second.json" > "$RUNNER_TEMP/result.json"
+          python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["estimate"] == 29.0' "$RUNNER_TEMP/result.json"
+          if "$bin" cc --ipxml examples/workload/app.ipxml --out "$RUNNER_TEMP/workload.ipxmodel.import"; then
+            echo "Compiler overwrote existing bundle" >&2; exit 1
+          fi
+      - name: Local browser smoke test
+        run: |
+          set -euo pipefail
+          target/debug/ipxml run "$RUNNER_TEMP/workload.ipxmodel.import" --serve --port 7860 > "$RUNNER_TEMP/ipxml.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; cat "$RUNNER_TEMP/ipxml.log"' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:7860/health; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:7860/ | grep -q 'Support workload estimator'
+          curl -fsS -F workload__0=10 -F workload__1=2 -F workload__2=3 http://127.0.0.1:7860/run | grep -q '17.0000'
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Origin: https://example.invalid' -F workload__0=10 http://127.0.0.1:7860/run)" = 403
+          test "$(curl -s -o /dev/null -w '%{http_code}' -F workload__999999999=1 http://127.0.0.1:7860/run)" = 400
+  docs:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: docs
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: docs/package-lock.json
+      - run: npm ci
+      - run: npm run build

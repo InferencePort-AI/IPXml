@@ -2,7 +2,6 @@
 const sidebars = {
   main: [
     'index',
-    'bundles',
     'getting-started',
     'beginner-guide',
     'schema',
@@ -18,6 +17,7 @@ const sidebars = {
       items: ['examples/mnist', 'examples/inception-v3']
     },
     'faq',
+    'product',
     'roadmap'
   ]
 };
