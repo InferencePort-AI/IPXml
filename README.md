@@ -55,6 +55,6 @@ The same pipeline runner is used by the desktop, browser and headless interfaces
 - [Schema reference](docs/docs/schema.md) · [CLI reference](docs/docs/cli.md)
 - [Product overview and pilot plan](docs/docs/product.md) · [Security and limitations](SECURITY.md)
 
-Install Rust (stable, edition 2024 support) and a platform C/C++ build toolchain. Cargo resolves native GUI and ONNX Runtime dependencies at build time; some platforms may need additional system libraries. See the [getting started guide](docs/docs/getting-started.md).
+Install Rust via rustup (the repository pins Rust 1.94.0) and a platform C/C++ build toolchain. Cargo resolves native GUI and ONNX Runtime dependencies at build time; some platforms may need additional system libraries. See the [getting started guide](docs/docs/getting-started.md).
 
 IPXml is developed as an independent deployment toolchain. Hosted orchestration, authenticated sharing, GPU execution guarantees and support for arbitrary model formats are future work, not current release claims.

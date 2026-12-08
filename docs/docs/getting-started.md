@@ -5,7 +5,7 @@ title: Getting started
 
 ## Build from source
 
-Install Rust stable with edition 2024 support and a platform C/C++ toolchain. Linux builds may require pkg-config, X11/Wayland and OpenGL development libraries. The build downloads ONNX Runtime dependencies.
+Install Rust via rustup (the repository pins Rust 1.94.0) and a platform C/C++ toolchain. Linux builds may require pkg-config, X11/Wayland and OpenGL development libraries. The build downloads ONNX Runtime dependencies.
 
 ```sh
 git clone https://github.com/sharktide/IPXml.git
