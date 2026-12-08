@@ -4,16 +4,16 @@ title: FAQ
 ---
 
 ## Does IPXml infer inputs automatically?
-No. IPXml is explicit by design. The schema is the source of truth.
+Basic controls can be inferred from some ONNX model signatures when inputs or outputs are omitted. Explicit bindings and tensor shapes are recommended; inferred controls are not guaranteed to match every model.
 
 ## Can I use custom labels?
 Yes. Provide `labels.inline` or `labels.path`.
 
 ## Is GPU supported?
-The runtime uses ONNX Runtime for inference. Pre/Post ops in this phase run on CPU using `ndarray`.
+The preview uses ONNX Runtime with CPU tensor operations. GPU execution is not guaranteed.
 
 ## Can I embed this UI?
-Yes. The UI backend is pluggable; current examples use egui.
+The native UI backend is based on egui. A stable third-party embedding SDK is not part of the preview.
 
 ## I still use `ipxml-cc` / `ipxml-runtime`. Is that okay?
-Yes. They are kept for compatibility. Prefer the unified `ipxml` CLI (`ipxml cc`, `ipxml run`, `ipxml editor`) for new workflows.
+`ipxml-cc cc` remains a compatibility command. Prefer the unified `ipxml` executable for all new workflows.

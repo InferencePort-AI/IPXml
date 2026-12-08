@@ -467,17 +467,17 @@ fn infer_input_kind(shape: &[usize]) -> (&'static str, Option<String>) {
             return ("image", Some("nhwc".to_string()));
         }
     }
-    let total = shape.iter().copied().filter(|d| *d > 0).product::<usize>();
-    if total <= 1 {
+    let total = shape.iter().copied().try_fold(1usize, |a, b| a.checked_mul(b));
+    if matches!(total, Some(0 | 1)) {
         ("number", None)
     } else {
-        ("text", None)
+        ("number_list", None)
     }
 }
 
 fn infer_output_kind(shape: &[usize]) -> &'static str {
-    let total = shape.iter().copied().filter(|d| *d > 0).product::<usize>();
-    if total <= 1 {
+    let total = shape.iter().copied().try_fold(1usize, |a, b| a.checked_mul(b));
+    if matches!(total, Some(0 | 1)) {
         return "number";
     }
     if shape.len() >= 2 {
@@ -559,7 +559,8 @@ async fn health_handler(State(state): State<Arc<WebState>>, headers: HeaderMap) 
 
 async fn index_handler(State(state): State<Arc<WebState>>, headers: HeaderMap) -> impl IntoResponse {
     if !allowed_local_request(&headers, state.port) { return StatusCode::FORBIDDEN.into_response(); }
-    Html(render_page(&state.app, None, None)).into_response()
+    let inputs = state.app.inputs.iter().map(|spec| (spec.id.clone(), ipxml_ui_core::input_value_for_spec(spec))).collect::<HashMap<_, _>>();
+    Html(render_page(&state.app, Some(&inputs), None)).into_response()
 }
 
 async fn run_handler(
@@ -596,7 +597,7 @@ async fn run_handler(
                     || spec.fields.is_some()
                 {
                     let text = String::from_utf8_lossy(&bytes).to_string();
-                    let limit = spec.fields.as_ref().map_or(1, |fields| fields.len()).min(4096);
+                    let limit = web_vector_len(spec);
                     if idx >= limit { return (StatusCode::BAD_REQUEST, "Invalid vector index").into_response(); }
                     let Some(parsed) = product::finite_number(text.trim()) else { return (StatusCode::BAD_REQUEST, "Invalid number").into_response(); };
                     set_number_list_value(&mut input_map, &base_id, idx, parsed);
@@ -671,6 +672,12 @@ fn parse_number_list_field_name(name: &str) -> Option<(String, usize)> {
     Some((id.to_string(), idx))
 }
 
+fn web_vector_len(spec: &ipxml_schema::InputSpec) -> usize {
+    spec.fields.as_ref().map(|fields| fields.len()).or_else(|| {
+        spec.tensor.as_ref()?.shape.as_ref()?.iter().try_fold(1usize, |a, b| a.checked_mul(*b))
+    }).unwrap_or(1).clamp(1, 4096)
+}
+
 fn set_number_list_value(
     input_map: &mut HashMap<String, InputValue>,
     input_id: &str,
@@ -739,7 +746,7 @@ fn render_page(
                                     .map(|field| field.default.unwrap_or(0.0))
                                     .collect::<Vec<_>>()
                             })
-                            .unwrap_or_else(|| vec![0.0])
+                            .unwrap_or_else(|| vec![0.0; web_vector_len(input)])
                     });
                 if let Some(fields) = &input.fields {
                     for (idx, field) in fields.iter().enumerate() {
@@ -750,7 +757,8 @@ fn render_page(
                         ));
                     }
                 } else {
-                    for (idx, value) in values.iter().enumerate() {
+                    for idx in 0..web_vector_len(input) {
+                        let value = values.get(idx).copied().unwrap_or(0.0);
                         html.push_str(&format!(
                             "<label>Value {}</label><input type=\"number\" step=\"any\" name=\"{}__{}\" value=\"{}\" />",
                             idx + 1,
@@ -788,9 +796,10 @@ fn render_page(
                 ));
             }
             "bool" | "boolean" | "checkbox" => {
+                let checked = inputs.and_then(|map| map.get(&input.id)).is_some_and(|v| matches!(v, InputValue::Bool(true)));
                 html.push_str(&format!(
-                    "<input type=\"checkbox\" name=\"{}\" />",
-                    product::escape(&input.id)
+                    "<input type=\"checkbox\" name=\"{}\" {} />",
+                    product::escape(&input.id), if checked { "checked" } else { "" }
                 ));
             }
             "multiple_choice" => {
@@ -798,9 +807,10 @@ fn render_page(
                 if let Some(choices) = &input.choices {
                     for choice in choices {
                         let value = choice.value.clone().unwrap_or_else(|| choice.id.clone());
+                        let selected = inputs.and_then(|map| map.get(&input.id)).is_some_and(|v| matches!(v, InputValue::Choice(c) if c == &value));
                         html.push_str(&format!(
-                            "<option value=\"{}\">{}</option>",
-                            product::escape(&value), product::escape(&choice.label)
+                            "<option value=\"{}\" {}>{}</option>",
+                            product::escape(&value), if selected { "selected" } else { "" }, product::escape(&choice.label)
                         ));
                     }
                 }

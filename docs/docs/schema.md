@@ -3,7 +3,7 @@ id: schema
 title: Schema Reference
 ---
 
-This page describes the `.ipxml` schema.
+This page describes the YAML-based `.ipxml` schema. Declared UI types do not imply support for arbitrary ONNX tensor types: the preview runner primarily supports float32 numeric and image inputs. Model bindings must match the ONNX signature.
 
 ## Top-Level
 
@@ -18,7 +18,7 @@ layout:
   rows: []
 ```
 
-`inputs`, `outputs`, and `layout` may be omitted. If missing, IPXml will infer inputs/outputs from the ONNX model and generate a default layout.
+`inputs`, `outputs`, and `layout` may be omitted. If missing, IPXml attempts to infer basic inputs/outputs from the ONNX model and generates a default layout. Explicit declarations are recommended, especially for multi-model pipelines.
 
 ### Multiple Models
 

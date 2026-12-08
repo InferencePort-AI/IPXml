@@ -116,13 +116,16 @@ pub fn softmax(tensor: &Tensor, axis: Option<isize>) -> Result<Tensor> {
 }
 
 pub fn argmax(tensor: &Tensor, axis: Option<isize>) -> Result<Tensor> {
+    if tensor.data.iter().any(|value| !value.is_finite()) {
+        return Err(anyhow!("Cannot rank non-finite tensor values"));
+    }
     let axis = normalize_axis(axis.unwrap_or(-1), tensor.ndim())?;
     let data = tensor
         .data
         .map_axis(Axis(axis), |lane| {
             lane.iter()
                 .enumerate()
-                .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
+                .max_by(|(_, a), (_, b)| a.total_cmp(b))
                 .map(|(idx, _)| idx as f32)
                 .unwrap_or(0.0)
         })
@@ -136,14 +139,17 @@ pub fn topk_values(
     axis: Option<isize>,
     largest: bool,
 ) -> Result<Tensor> {
+    if tensor.data.iter().any(|value| !value.is_finite()) {
+        return Err(anyhow!("Cannot rank non-finite tensor values"));
+    }
     let axis = normalize_axis(axis.unwrap_or(-1), tensor.ndim())?;
     let mut output = Vec::new();
     for lane in tensor.data.lanes(Axis(axis)) {
         let mut pairs: Vec<(usize, f32)> = lane.iter().cloned().enumerate().collect();
         if largest {
-            pairs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+            pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
         } else {
-            pairs.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+            pairs.sort_by(|a, b| a.1.total_cmp(&b.1));
         }
         output.extend(pairs.iter().take(k).map(|(_, v)| *v));
     }
@@ -162,6 +168,9 @@ pub fn topk_indices(
     axis: Option<isize>,
     largest: bool,
 ) -> Result<Vec<(usize, f32)>> {
+    if tensor.data.iter().any(|value| !value.is_finite()) {
+        return Err(anyhow!("Cannot rank non-finite tensor values"));
+    }
     let axis = normalize_axis(axis.unwrap_or(-1), tensor.ndim())?;
     let data = &tensor.data;
     if data.ndim() > 2 {
@@ -179,9 +188,9 @@ pub fn topk_indices(
         lane.iter().cloned().enumerate().collect()
     };
     if largest {
-        pairs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
     } else {
-        pairs.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+        pairs.sort_by(|a, b| a.1.total_cmp(&b.1));
     }
     Ok(pairs.into_iter().take(k).collect())
 }

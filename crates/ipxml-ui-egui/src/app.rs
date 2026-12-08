@@ -579,6 +579,9 @@ impl PipelineRunner {
 
             for (name, value) in outputs.iter() {
                 let tensor = extract_output_tensor_ref(&value)?;
+                if tensor.data.iter().any(|v| !v.is_finite()) {
+                    return Err(anyhow!("Model '{}' returned non-finite values for '{}'", model.id, name));
+                }
                 model_outputs.insert((model.id.clone(), name.to_string()), tensor);
             }
         }
