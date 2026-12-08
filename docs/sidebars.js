@@ -3,6 +3,7 @@ const sidebars = {
   main: [
     'index',
     'getting-started',
+    'deployment',
     'beginner-guide',
     'schema',
     'preprocess-postprocess',

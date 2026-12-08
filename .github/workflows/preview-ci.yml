@@ -66,3 +66,24 @@ jobs:
           cache-dependency-path: docs/package-lock.json
       - run: npm ci
       - run: npm run build
+
+  server:
+    runs-on: ubuntu-latest
+    env:
+      IPXML_API_KEY: ci-test-key-not-for-production-12345678
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94.0
+      - name: Test headless engine
+        run: cargo test --locked -p ipxml-engine --features server
+      - name: Build headless binaries
+        run: cargo build --locked -p ipxml-engine --features server --bin ipxml-serve && cargo build --locked -p ipxml-cc
+      - name: Persistent deployment smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          target/debug/ipxml-cc cc --ipxml examples/workload/app.ipxml --out "$RUNNER_TEMP/workload-server.ipxmodel"
+          target/debug/ipxml-serve --bundle "$RUNNER_TEMP/workload-server.ipxmodel" --workers 2 --threads 1 > "$RUNNER_TEMP/ipxml-server.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; cat "$RUNNER_TEMP/ipxml-server.log"' EXIT
+          python3 scripts/smoke-server.py http://127.0.0.1:8080
