@@ -19,6 +19,7 @@ long_description = "Runtime for executing and compiling IPXml declarative AI dep
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 ipxml-bundle = { path = "../ipxml-bundle" }
+ipxml-engine = { path = "../ipxml-engine" }
 ipxml-schema = { path = "../ipxml-schema" }
 ipxml-ui-core = { path = "../ipxml-ui-core" }
 ipxml-ui-egui = { path = "../ipxml-ui-egui" }

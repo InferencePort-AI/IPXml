@@ -1,0 +1,29 @@
+[package]
+name = "ipxml-engine"
+version = "1.0.0"
+edition = "2024"
+
+[features]
+default = []
+server = ["dep:axum", "dep:tokio"]
+
+[[bin]]
+name = "ipxml-serve"
+path = "src/bin/serve.rs"
+required-features = ["server"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+ipxml-bundle = { path = "../ipxml-bundle" }
+ipxml-schema = { path = "../ipxml-schema" }
+ipxml-ui-core = { path = "../ipxml-ui-core" }
+ipxcs-core = { path = "../ipxcs-core" }
+image = "0.24"
+ndarray = "0.17"
+ort = { version = "2.0.0-rc.12", features = ["ndarray", "download-binaries"] }
+rhai = "1"
+hound = "3"
+serde_json = "1"
+axum = { version = "0.7", optional = true }
+tokio = { version = "1.38", features = ["rt-multi-thread", "macros", "sync"], optional = true }

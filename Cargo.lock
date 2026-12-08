@@ -2333,6 +2333,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ipxml-engine"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "hound",
+ "image",
+ "ipxcs-core",
+ "ipxml-bundle",
+ "ipxml-schema",
+ "ipxml-ui-core",
+ "ndarray",
+ "ort",
+ "rhai",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "ipxml-runtime"
 version = "1.0.0"
 dependencies = [
@@ -2340,6 +2360,7 @@ dependencies = [
  "axum",
  "clap",
  "ipxml-bundle",
+ "ipxml-engine",
  "ipxml-schema",
  "ipxml-ui-core",
  "ipxml-ui-egui",
@@ -2372,15 +2393,10 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "eframe",
- "hound",
- "image",
- "ipxcs-core",
+ "ipxml-engine",
  "ipxml-schema",
  "ipxml-ui-core",
- "ndarray",
- "ort",
  "rfd",
- "rhai",
  "serde_yaml",
 ]
 

@@ -24,6 +24,7 @@ pub fn find_output<'a>(app: &'a IpxmlApp, id: &str) -> Option<&'a OutputSpec> {
 
 #[derive(Debug, Clone)]
 pub enum InputValue {
+    Tensor { shape: Vec<usize>, data: Vec<f32> },
     Text(String),
     Number(f64),
     NumberList(Vec<f64>),
@@ -37,6 +38,7 @@ pub enum InputValue {
 
 #[derive(Debug, Clone)]
 pub enum OutputValue {
+    Tensor { shape: Vec<usize>, data: Vec<f32> },
     Text(String),
     Number(f64),
     ImagePath(String),
@@ -68,7 +70,7 @@ pub fn input_value_for_spec(spec: &InputSpec) -> InputValue {
         "multi_select" => InputValue::Choices(Vec::new()),
         "audio" => InputValue::AudioPath(String::new()),
         "video" => InputValue::VideoPath(String::new()),
-        "number_list" | "number_vector" | "vector" => InputValue::NumberList(Vec::new()),
+        "number_list" | "number_vector" | "vector" | "tensor" => InputValue::NumberList(Vec::new()),
         "text" | "string" | "textarea" => InputValue::Text(String::new()),
         "number" | "float" | "int" | "integer" => InputValue::Number(0.0),
         "bool" | "boolean" => InputValue::Bool(false),
@@ -79,6 +81,7 @@ pub fn input_value_for_spec(spec: &InputSpec) -> InputValue {
 
 pub fn output_value_for_spec(spec: &OutputSpec) -> OutputValue {
     match normalize_kind(&spec.kind).as_str() {
+        "tensor" => OutputValue::Tensor { shape: Vec::new(), data: Vec::new() },
         "text" | "label" | "string" => OutputValue::Text(String::new()),
         "number" | "float" | "int" | "integer" => OutputValue::Number(0.0),
         "image" | "file" | "path" => OutputValue::ImagePath(String::new()),

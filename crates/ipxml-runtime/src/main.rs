@@ -13,7 +13,8 @@ use ipxml_bundle::{
 };
 use ipxml_schema::load_ipxml_from_str;
 use ipxml_ui_core::{InputValue, OutputValue, UiBackend, UiContext};
-use ipxml_ui_egui::{EguiBackend, ModelEntry, PipelineRunner, run_editor};
+use ipxml_ui_egui::{EguiBackend, run_editor};
+use ipxml_engine::{ModelEntry, PipelineRunner};
 use ort::session::Session;
 use ort::value::ValueType;
 
@@ -116,10 +117,10 @@ fn main() -> anyhow::Result<()> {
         }
         Commands::Predict { bundle, input } => {
             let (app, models, labels) = prepare_bundle(&bundle)?;
-            let values = product::parse_inputs(&app, &fs::read_to_string(input)?)?;
+            let values = ipxml_engine::parse_inputs(&app, &fs::read_to_string(input)?)?;
             let mut runner = PipelineRunner::new(models)?;
             let outputs = runner.run(&app, &values, &labels)?;
-            println!("{}", serde_json::to_string_pretty(&product::json_outputs(outputs)?)?);
+            println!("{}", serde_json::to_string_pretty(&ipxml_engine::json_outputs(outputs)?)?);
         }
         Commands::Run {
             bundle,
@@ -850,6 +851,7 @@ fn render_page(
             html.push_str(&format!("<strong>{}</strong><br/>", product::escape(&output.label)));
             if let Some(value) = outputs.get(&output.id) {
                 match value {
+                    OutputValue::Tensor { shape, data } => html.push_str(&format!("<p>Tensor shape {:?} ({} elements)</p><pre>{:?}</pre>", shape, data.len(), &data[..data.len().min(32)])),
                     OutputValue::Text(text) => html.push_str(&format!("<pre>{}</pre>", product::escape(text))),
                     OutputValue::Number(num) => html.push_str(&format!("<p>{:.4}</p>", num)),
                     OutputValue::ImagePath(_) | OutputValue::AudioPath(_) | OutputValue::VideoPath(_) => html.push_str("<p>Media output is available in the desktop runtime.</p>"),
@@ -918,6 +920,7 @@ fn eval_condition_web(expr: &str, inputs: Option<&HashMap<String, InputValue>>) 
                 InputValue::NumberList(v) => {
                     scope.push(id.as_str(), v.len() as i64);
                 }
+                InputValue::Tensor { data, .. } => { scope.push(id.as_str(), data.len() as i64); }
                 InputValue::Choices(v) => {
                     scope.push(id.as_str(), v.len() as i64);
                 }
