@@ -1,6 +1,9 @@
 name: Real-model parity
 on:
   workflow_dispatch:
+  push:
+    branches: ['product/ipxml-developer-preview']
+    paths: ['.github/workflows/model-parity.yml']
 permissions:
   contents: read
 jobs:

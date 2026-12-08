@@ -19,3 +19,5 @@ mod plan;
 pub mod batch;
 
 mod processors;
+
+mod hf_processor;

@@ -1,6 +1,9 @@
 name: Accelerator build check
 on:
   workflow_dispatch:
+  push:
+    branches: ['product/ipxml-developer-preview']
+    paths: ['.github/workflows/gpu-build.yml']
 permissions:
   contents: read
 jobs:

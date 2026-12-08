@@ -133,6 +133,8 @@ pub enum Step {
     MaskedMean { source: String, mask: String, output: String },
     ImageDecode { source: String, output: String, width: usize, height: usize, #[serde(default)] layout: ImageLayout, #[serde(default)] color: ImageColor, #[serde(default)] filter: ImageFilter },
     AudioDecode { source: String, output: String, sample_rate: Option<u32> },
+    ImageProcessor { source: String, output: String, config: String },
+    PadOrTrim { source: String, output: String, axis: usize, length: usize, #[serde(default)] value: f32 },
     Stft { source: String, output: String, fft_size: usize, hop: usize, #[serde(default)] center: bool },
     Mel { source: String, output: String, sample_rate: u32, fft_size: usize, bands: usize, #[serde(default)] min_hz: f32, max_hz: Option<f32>, #[serde(default)] slaney: bool },
     LogMel { source: String, output: String, #[serde(default = "default_floor")] floor: f32, dynamic_range: Option<f32>, #[serde(default)] whisper_scale: bool },
@@ -443,6 +445,7 @@ fn validate_steps(steps: &[Step], recipe: &Recipe, depth: usize, n: &mut usize) 
                 ipxml_schema::validate_relative_path(tokenizer).map_err(anyhow::Error::msg)?;
             }
             Step::Decode { tokenizer, .. } => ipxml_schema::validate_relative_path(tokenizer).map_err(anyhow::Error::msg)?,
+            Step::ImageProcessor {config,..}=>ipxml_schema::validate_relative_path(config).map_err(anyhow::Error::msg)?,
             Step::Transform { operations, .. } => {
                 ensure!(operations.len() <= 64 && operations.iter().all(safe_transform), "Unsupported or unbounded recipe transform");
             }
@@ -462,6 +465,7 @@ pub struct RecipeRunner {
     sessions: BTreeMap<String, Session>,
     tokenizers: HashMap<String, super::tokenizer::NativeTokenizer>,
     plan: super::plan::Plan,
+    image_processors: HashMap<String,super::hf_processor::ImageProcessor>,
 }
 
 impl RecipeRunner {
@@ -539,6 +543,8 @@ impl RecipeRunner {
         }
         let mut tokenizers = HashMap::new();
         collect_tokenizers(&recipe.pipeline, &root, &mut tokenizers)?;
+        let mut image_processors=HashMap::new();
+        collect_processors(&recipe.pipeline,&root,&mut image_processors)?;
         verify_invocations(&recipe.pipeline, &sessions)?;
         if recipe.batchable {
             let Step::Infer {model,..}=&recipe.pipeline[0] else {unreachable!()};
@@ -548,7 +554,7 @@ impl RecipeRunner {
                 ensure!(!shape.is_empty() && shape[0]==-1,"Batchable graph must expose dynamic batch axis on every input/output");
             }
         }
-        Ok(Self { recipe, sessions, tokenizers, plan })
+        Ok(Self { recipe, sessions, tokenizers, plan, image_processors })
     }
 
     pub fn plan_summary(&self) -> Value { self.plan.summary() }
@@ -581,11 +587,11 @@ impl RecipeRunner {
         let mut execution = ExecutionState { remaining: self.recipe.limits.steps, deadline, run_options: watchdog.options.clone(), cancelled, event_sink, fuse: self.recipe.fuse_elementwise, limit: self.recipe.limits.state_bytes, rng: StdRng::seed_from_u64(seed), timings: Vec::new() };
         if self.recipe.reclaim_unused {
             for (step,live) in self.recipe.pipeline.iter().zip(&self.plan.live_after) {
-                execute(std::slice::from_ref(step), &mut self.sessions, &mut self.tokenizers, &mut state, &mut execution)?;
+                execute(std::slice::from_ref(step), &mut self.sessions, &mut self.tokenizers, &self.image_processors, &mut state, &mut execution)?;
                 state.retain(|name,_|live.contains(name));
             }
         } else {
-            execute(&self.recipe.pipeline, &mut self.sessions, &mut self.tokenizers, &mut state, &mut execution)?;
+            execute(&self.recipe.pipeline, &mut self.sessions, &mut self.tokenizers, &self.image_processors, &mut state, &mut execution)?;
         }
         let mut out = serde_json::Map::new();
         for (name, source) in &self.recipe.outputs { out.insert(name.clone(), export(get(&state,source)?)?); }
@@ -676,7 +682,7 @@ impl ExecutionState<'_> {
     fn tick(&mut self) -> Result<()> { ensure!(self.remaining > 0 && Instant::now() <= self.deadline && !self.cancelled.load(std::sync::atomic::Ordering::Relaxed), "Recipe execution budget exceeded or cancelled"); self.remaining -= 1; Ok(()) }
 }
 
-fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers: &mut HashMap<String, super::tokenizer::NativeTokenizer>, state: &mut HashMap<String, Slot>, e: &mut ExecutionState<'_>) -> Result<()> {
+fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers: &mut HashMap<String, super::tokenizer::NativeTokenizer>, image_processors:&HashMap<String,super::hf_processor::ImageProcessor>, state: &mut HashMap<String, Slot>, e: &mut ExecutionState<'_>) -> Result<()> {
     for step in steps {
         e.tick()?;
         match step {
@@ -970,6 +976,20 @@ fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers:
                 let array = super::media::decode_audio(get(state,source)?.binary()?,*sample_rate)?;
                 put(state,output,from_float(array)?,e.limit)?;
             }
+            Step::ImageProcessor {source,output,config}=>{
+                let processor=image_processors.get(config).context("Image processor not loaded")?;
+                put(state,output,from_float(processor.process(get(state,source)?.binary()?)?)?,e.limit)?;
+            }
+            Step::PadOrTrim {source,output,axis,length,value}=>{
+                let data=float_array(get(state,source)?)?;
+                ensure!(*axis<data.ndim()&&*length>0&&value.is_finite(),"Invalid pad/trim");
+                let mut shape=data.shape().to_vec();shape[*axis]=*length;
+                check_shape(&shape)?;
+                let n=(*length).min(data.shape()[*axis]);
+                let mut out=ArrayD::from_elem(IxDyn(&shape),*value);
+                out.slice_axis_mut(Axis(*axis),ndarray::Slice::from(..n)).assign(&data.slice_axis(Axis(*axis),ndarray::Slice::from(..n)));
+                put(state,output,from_float(out)?,e.limit)?;
+            }
             Step::Stft {source,output,fft_size,hop,center}=>{
                 let arr=float_array(get(state,source)?)?;
                 put(state,output,from_float(super::processors::stft(&arr,*fft_size,*hop,*center)?)?,e.limit)?;
@@ -1042,8 +1062,8 @@ fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers:
                 let token = sample(&all[all.len()-vocab..],*temperature,*top_k,*top_p,&mut e.rng)?;
                 put(state,output,Slot::native(Tensor::from_array((vec![1,1],vec![token as i64]))?.into_dyn()),e.limit)?;
             }
-            Step::Repeat { count, until, steps } => { for _ in 0..*count { e.tick()?; execute(steps,sessions,tokenizers,state,e)?; if let Some(c) = until { if condition(state,c)? { break; } } } }
-            Step::If { condition: c, then, otherwise } => { let chosen = if condition(state,c)? { then } else { otherwise }; execute(chosen,sessions,tokenizers,state,e)?; }
+            Step::Repeat { count, until, steps } => { for _ in 0..*count { e.tick()?; execute(steps,sessions,tokenizers,image_processors,state,e)?; if let Some(c) = until { if condition(state,c)? { break; } } } }
+            Step::If { condition: c, then, otherwise } => { let chosen = if condition(state,c)? { then } else { otherwise }; execute(chosen,sessions,tokenizers,image_processors,state,e)?; }
         }
         ensure!(Instant::now() <= e.deadline && !e.cancelled.load(std::sync::atomic::Ordering::Relaxed), "Recipe execution deadline exceeded or cancelled");
     }
@@ -1082,6 +1102,7 @@ fn verify_tokenizer_files(steps: &[Step], files: &HashSet<&String>) -> Result<()
     for step in steps {
         match step {
             Step::Tokenize { tokenizer, .. } | Step::Decode { tokenizer, .. } => ensure!(files.contains(tokenizer), "Tokenizer must be listed in repository.files"),
+            Step::ImageProcessor{config,..}=>ensure!(files.contains(config),"Image processor must be listed in repository.files"),
             Step::Repeat { steps, .. } => verify_tokenizer_files(steps,files)?,
             Step::If { then, otherwise, .. } => { verify_tokenizer_files(then,files)?; verify_tokenizer_files(otherwise,files)?; }
             _ => {}
@@ -1108,4 +1129,18 @@ fn scalar_op(op:&OpSpec)->Option<ScalarOp>{
         OpSpec::Abs=>Some(ScalarOp::Abs),
         _=>None,
     }
+}
+
+fn collect_processors(steps:&[Step],root:&Path,out:&mut HashMap<String,super::hf_processor::ImageProcessor>)->Result<()>{
+    for step in steps {
+        match step {
+            Step::ImageProcessor{config,..}=>{
+                if !out.contains_key(config){out.insert(config.clone(),super::hf_processor::ImageProcessor::load(&read_bounded(&local_file(root,config)?,1024*1024)?)?);}
+            }
+            Step::Repeat{steps,..}=>collect_processors(steps,root,out)?,
+            Step::If{then,otherwise,..}=>{collect_processors(then,root,out)?;collect_processors(otherwise,root,out)?;}
+            _=>{}
+        }
+    }
+    Ok(())
 }

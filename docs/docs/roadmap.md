@@ -32,3 +32,7 @@ Maintain executable recipes and golden output comparisons against the original r
 ## Deployment gates
 
 InferencePort owns artifact verification, network isolation, quotas, request cancellation, billing, autoscaling and replica lifecycle. Release only tested runtime builds; no public multi-tenant deployment until resource limits and isolation are independently verified.
+
+## Next validation and optimization gates
+
+The runtime now includes a compiled definite-assignment/last-use plan, independent graph parallelism, state limits, explicit cached generation, stateless dynamic microbatching, elementary CPU operation fusion, audio spectral processing, DDIM, named chat formats, and selected HF image processor configuration support. These are not a universal compiler or full generation scheduler. Remaining gates include continuous batching across evolving decoder sequences, GPU-resident I/O binding and device kernels, pooled tensor allocation, verified accelerator builds and physical GPU benchmarks, additional processor/template and scheduler families, real-model parity beyond MiniLM, and isolated fleet rollout.

@@ -35,7 +35,7 @@ pub fn format_chat(messages:&[Message],format:ChatFormat,generation_prompt:bool)
     Ok(out)
 }
 
-// FFT: iterative radix-2 Cooley-Tukey. Non-power-of-two windows are rejected.
+// FFT: iterative radix-2 Cooley-Tukey; mixed-radix path for composite windows.
 fn fft(re:&mut[f64],im:&mut[f64]){
     let n=re.len();let mut j=0;
     for i in 1..n {
@@ -61,9 +61,35 @@ fn fft(re:&mut[f64],im:&mut[f64]){
     }
 }
 
+// Mixed radix decomposition, with small prime DFT leaves. This supports
+// common 400-point speech windows without a quadratic full-window DFT.
+fn supported_fft(mut n:usize)->bool{
+    for p in [2,3,5,7,11,13,17,19,23,29,31] {while n%p==0 && n>1 {n/=p;}}
+    n==1
+}
+fn mixed_fft(re:&[f64],im:&[f64])->(Vec<f64>,Vec<f64>){
+    let n=re.len();
+    if n.is_power_of_two(){let mut r=re.to_vec();let mut i=im.to_vec();fft(&mut r,&mut i);return(r,i);}
+    let factor=[2,3,5,7,11,13,17,19,23,29,31].into_iter().find(|&p|n%p==0).unwrap_or(n);
+    let m=n/factor;
+    let parts=(0..factor).map(|j|{
+        let r=(0..m).map(|k|re[k*factor+j]).collect::<Vec<_>>();
+        let i=(0..m).map(|k|im[k*factor+j]).collect::<Vec<_>>();
+        mixed_fft(&r,&i)
+    }).collect::<Vec<_>>();
+    let mut out_r=vec![0.;n];let mut out_i=vec![0.;n];
+    for k in 0..n{
+        for (j,(r,i)) in parts.iter().enumerate(){
+            let (s,c)=(-std::f64::consts::TAU*(j*k) as f64/n as f64).sin_cos();
+            out_r[k]+=r[k%m]*c-i[k%m]*s;out_i[k]+=r[k%m]*s+i[k%m]*c;
+        }
+    }
+    (out_r,out_i)
+}
+
 pub fn stft(x:&ArrayD<f32>,n:usize,hop:usize,center:bool)->Result<ArrayD<f32>>{
     ensure!(x.ndim()==1||(x.ndim()==2&&x.shape()[0]==1),"STFT expects mono [samples] or [1,samples]");
-    ensure!((16..=4096).contains(&n)&&n.is_power_of_two()&&hop>0&&hop<=n,"Invalid FFT size/hop");
+    ensure!((16..=4096).contains(&n)&&supported_fft(n)&&hop>0&&hop<=n,"Invalid FFT size/hop");
     let data=x.iter().copied().collect::<Vec<_>>();
     ensure!(!data.is_empty()&&data.iter().all(|v|v.is_finite()),"Invalid waveform");
     let pad=if center {n/2}else{0};
@@ -82,7 +108,7 @@ pub fn stft(x:&ArrayD<f32>,n:usize,hop:usize,center:bool)->Result<ArrayD<f32>>{
             let idx=if raw<0 {-raw}else if raw>=data.len() as isize{2*(data.len() as isize-1)-raw}else{raw};
             re[i]=data[idx as usize] as f64*window[i];im[i]=0.;
         }
-        fft(&mut re,&mut im);
+        if n.is_power_of_two(){fft(&mut re,&mut im);}else{(re,im)=mixed_fft(&re,&im);}
         for b in 0..bins{out[[b,frame]]=(re[b]*re[b]+im[b]*im[b]) as f32;}
     }
     Ok(out)
@@ -94,7 +120,7 @@ fn mel_to_hz(m:f64,slaney:bool)->f64{
     if !slaney {700.*(10f64.powf(m/2595.)-1.)}else if m<15.{m*(200./3.)}else{1000.*((m-15.)*(6.4f64.ln()/27.)).exp()}
 }
 pub fn mel(x:&ArrayD<f32>,rate:u32,n:usize,bands:usize,min:f32,max:Option<f32>,slaney:bool)->Result<ArrayD<f32>>{
-    ensure!((8000..=192000).contains(&rate)&&(16..=4096).contains(&n)&&n.is_power_of_two()&&(1..=256).contains(&bands),"Invalid Mel parameters");
+    ensure!((8000..=192000).contains(&rate)&&(16..=4096).contains(&n)&&supported_fft(n)&&(1..=256).contains(&bands),"Invalid Mel parameters");
     ensure!(x.ndim()==2&&x.shape()[0]==n/2+1&&x.iter().all(|v|v.is_finite()&&*v>=0.),"Mel expects [fft bins,frames] power spectrum");
     let max=max.unwrap_or(rate as f32/2.);
     ensure!(min.is_finite()&&max.is_finite()&&min>=0.&&min<max&&max<=rate as f32/2.,"Invalid Mel frequency range");
@@ -144,6 +170,15 @@ mod tests{
     #[test]fn fft_dc(){
         let mut r=vec![1.;16];let mut i=vec![0.;16];fft(&mut r,&mut i);
         assert!((r[0]-16.).abs()<1e-10);assert!(r[1..].iter().all(|v|v.abs()<1e-10));
+    }
+    #[test]fn mixed_fft_matches_direct_dft(){
+        let n=400;let r=(0..n).map(|i|(i as f64*0.1).sin()).collect::<Vec<_>>();
+        let (out_r,out_i)=mixed_fft(&r,&vec![0.;n]);
+        for k in 0..n {
+            let (mut a,mut b)=(0.,0.);
+            for (j,v) in r.iter().enumerate(){let (s,c)=(-std::f64::consts::TAU*(j*k) as f64/n as f64).sin_cos();a+=v*c;b+=v*s;}
+            assert!((out_r[k]-a).abs()<1e-8 && (out_i[k]-b).abs()<1e-8);
+        }
     }
     #[test]fn stft_mel_zero(){
         let x=ArrayD::zeros(IxDyn(&[1,64]));let s=stft(&x,16,8,false).unwrap();

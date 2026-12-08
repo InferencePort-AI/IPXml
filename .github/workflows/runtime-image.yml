@@ -1,6 +1,9 @@
 name: Isolated runtime image smoke test
 on:
   workflow_dispatch:
+  push:
+    branches: ['product/ipxml-developer-preview']
+    paths: ['.github/workflows/runtime-image.yml']
 permissions:
   contents: read
 jobs:

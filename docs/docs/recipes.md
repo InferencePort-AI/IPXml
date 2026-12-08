@@ -133,7 +133,7 @@ The generate operation handles a single sequence with declared decoder token/log
 
 ## Native audio and diffusion operations
 
-The speech path exposes stft (periodic Hann, radix-2 FFT, power spectrum, optional reflect centering), mel (HTK or Slaney scale; Slaney area normalization), and log_mel (log10 floor, optional dynamic range and Whisper-style affine scaling). Frame orientation is [frequency, time]. Only power-of-two FFT sizes are supported: common Whisper 400-point FFT configurations still need a general FFT implementation. These are primitives, not a claim of model parity.
+The speech path exposes stft (periodic Hann, radix-2 FFT, power spectrum, optional reflect centering), mel (HTK or Slaney scale; Slaney area normalization), and log_mel (log10 floor, optional dynamic range and Whisper-style affine scaling). Frame orientation is [frequency, time]. FFT sizes with prime factors at most 31 are supported (including common 400-point speech windows); pad_or_trim can set a waveform or spectrum length explicitly. These are primitives, not a claim of model parity.
 
 Diffusion recipes can build seeded normal noise, classifier-free guidance, and deterministic DDIM eta=0 steps with explicit cumulative alpha values and epsilon/sample/v_prediction modes. Other scheduler families and full diffusion workflows are not yet built in.
 
@@ -146,3 +146,5 @@ Advanced opt-in fuse_elementwise: true combines adjacent supported scalar operat
 The repository includes a pinned sentence-transformers/all-MiniLM-L6-v2 ONNX recipe and a manual Real-model parity workflow comparing tokenizer, graph, pooling and normalization with Python ONNX Runtime. Python is used only for testing. The reference workflow must pass before marking the recipe validated.
 
 The deploy/Dockerfile builds a non-root CPU runtime. The example Kubernetes deployment provides a read-only model mount/root filesystem, resource limits, startup/readiness/liveness probes, no service-account token, restricted security context and default-deny egress policy. Replace placeholder image, PVC, secret and gateway labels in your own isolated deployment namespace. A standard container is not a sufficient isolation boundary for arbitrary untrusted native model execution; use a dedicated sandbox or microVM and a trusted artifact validation process. The image smoke workflow and accelerator compile workflow are manually triggered; physical GPU tests remain separate.
+
+The image_processor step reads a staged Hugging Face preprocessor_config.json at startup. Supported families are ViT, CLIP and DeiT RGB processing with explicit size/shortest-edge resize, optional center crop, interpolation selection, rescale and channel normalization. It emits [1,3,height,width]. Unsupported padding or other processor types fail explicitly. PIL-level interpolation parity still needs real-model reference tests.

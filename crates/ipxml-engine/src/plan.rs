@@ -75,7 +75,7 @@ fn dependencies(step:&Step)->(Vec<&str>,Vec<&str>) {
         Step::Copy{source,output}|Step::Alias{source,output}|Step::Transform{source,output,..}|
         Step::Cast{source,output,..}|Step::Reshape{source,output,..}|Step::ShapeOf{source,output}|
         Step::Slice{source,output,..}|Step::ImageDecode{source,output,..}|Step::AudioDecode{source,output,..}|
-        Step::Decode{source,output,..}|Step::Sample{source,output,..}|Step::Stft{source,output,..}|Step::Mel{source,output,..}|Step::LogMel{source,output,..}|Step::FormatChat{source,output,..}=>(vec![source],vec![output]),
+        Step::Decode{source,output,..}|Step::Sample{source,output,..}|Step::Stft{source,output,..}|Step::Mel{source,output,..}|Step::LogMel{source,output,..}|Step::FormatChat{source,output,..}|Step::ImageProcessor{source,output,..}|Step::PadOrTrim{source,output,..}=>(vec![source],vec![output]),
         Step::Drop{source}|Step::Emit{source,..}=>(vec![source],vec![]),
         Step::Infer{inputs,outputs,..}=>(inputs.values().map(String::as_str).collect(),outputs.values().map(String::as_str).collect()),
         Step::Generate{initial_token,cache,inputs,attention,position,output,..}=>{
