@@ -3,17 +3,30 @@ id: roadmap
 title: Roadmap
 ---
 
-## Developer preview
+## Mission
 
-Local bundles, desktop and browser execution, headless predictions, deterministic examples, manifest checking and inspection.
+Replace model-specific Python inference scripts with declarative, reusable YAML recipes. Serving is a consumer of the recipe engine, not the defining feature.
 
-## Pilot gates
+## Current preview
 
-- Validate model compatibility and installation across supported operating systems.
-- Add model metadata, reproducible versioning and a compatibility suite for real workloads.
-- Improve input validation, cancellation, inference resource controls and editor diagnostics.
-- Confirm model distribution rights and project licensing before publishing installers.
+- File-backed ONNX repositories and external-data resolution, portable small-model bundles.
+- Ordered model graphs with named inputs/outputs, per-binding transforms and literal tensors.
+- Float32 tensor transforms, image decoding, output decoding and raw tensors.
+- Persistent inference server with readiness, authentication, bounded workers and timing.
 
-## Future direction
+## Priority: recipe completeness
 
-Authenticated artifact distribution, isolated hosted deployment, model registry integration and observability. These require separate engineering and validation; they are not available in the current preview.
+1. Native typed values: preserve int64 token IDs, bool masks, float16/bfloat16 caches and model output types without float32 round-tripping.
+2. Native Hugging Face tokenizer.json and processor configuration support, including padding, truncation, special tokens, masks and detokenization.
+3. Named tensor expressions: combine inputs and intermediate tensors, broadcasting, concatenation, slicing, padding, pooling, reductions and model-specific decode operators.
+4. Bounded execution control flow: loops, state, stop conditions, sampling, KV-cache reuse and token streaming; diffusion schedulers and multimodal pipelines.
+5. Artifact resolution: pin Hugging Face commit revisions, materialize only declared graphs/sidecars/tokenizers/configs into isolated immutable snapshots. No remote Python execution by default.
+6. Backend/hardware selection: CPU, GPU execution providers, precision, graph optimizations, memory policies and large-model compatibility.
+
+## Compatibility gates
+
+Maintain executable recipes and golden output comparisons against the original reference pipeline. Cover vision classification/detection, text embeddings, encoder-decoder models, autoregressive models, diffusion and audio separately. A model family is supported only after validating representative graph signatures, preprocessing, output semantics and resource requirements. Not every Hugging Face repository contains ONNX or uses supported operators; report unsupported recipes clearly.
+
+## Deployment gates
+
+InferencePort owns artifact verification, network isolation, quotas, request cancellation, billing, autoscaling and replica lifecycle. Release only tested runtime builds; no public multi-tenant deployment until resource limits and isolation are independently verified.

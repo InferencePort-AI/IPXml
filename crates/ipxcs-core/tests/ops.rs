@@ -81,3 +81,28 @@ fn test_expr_scale() {
     assert!(approx_eq(values[0], 2.0));
     assert!(approx_eq(values[1], 4.0));
 }
+
+#[test]
+fn topk_preserves_non_last_axis() {
+    let tensor = Tensor::new(array![[1.0, 9.0], [3.0, 2.0], [2.0, 7.0]].into_dyn());
+    let out = apply_ops(tensor, &[OpSpec::TopK { k: 2, axis: Some(0), largest: Some(true) }]).unwrap();
+    assert_eq!(out.data, array![[3.0, 9.0], [2.0, 7.0]].into_dyn());
+}
+
+#[test]
+fn l2_normalize_and_explicit_channels() {
+    let out = apply_ops(Tensor::new(array![[3.0, 4.0]].into_dyn()), &[OpSpec::L2Normalize { axis: Some(-1), epsilon: None }]).unwrap();
+    assert!(approx_eq(out.data[[0, 0]], 0.6));
+    assert!(approx_eq(out.data[[0, 1]], 0.8));
+    let data = array![[1.0, 2.0], [3.0, 4.0]].into_dyn();
+    let out = apply_ops(Tensor::new(data), &[OpSpec::ChannelNormalize { axis: 1, mean: vec![1.0, 2.0], std: vec![1.0, 2.0], scale: None }]).unwrap();
+    assert_eq!(out.data, array![[0.0, 0.0], [2.0, 1.0]].into_dyn());
+}
+
+#[test]
+fn invalid_ops_return_errors() {
+    let tensor = Tensor::new(array![1.0, 2.0].into_dyn());
+    assert!(apply_ops(tensor.clone(), &[OpSpec::Gather { axis: 0, indices: vec![2] }]).is_err());
+    assert!(apply_ops(tensor.clone(), &[OpSpec::Clip { min: 1.0, max: 0.0 }]).is_err());
+    assert!(apply_ops(tensor, &[OpSpec::Normalize { scale: None, mean: Some(vec![1.0; 3]), std: Some(vec![1.0; 3]) }]).is_err());
+}
