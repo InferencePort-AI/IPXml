@@ -39,7 +39,7 @@ Graph input/output names must match the real ONNX signature. For dynamic dimensi
 
 - infer: named graph input and output mapping. Values can be overwritten to carry request-local recurrent state.
 - constant, copy: construct and duplicate typed values.
-- tokenize, decode: currently a deliberately restricted WordPiece tokenizer.json subset, not general Transformers compatibility. Unsupported configurations and non-ASCII alphanumeric input fail explicitly.
+- tokenize, decode: uses the native Hugging Face Rust tokenizer library for supported tokenizer.json configurations (including BPE, WordPiece and Unigram), with paired text, special tokens, masks, token type IDs, explicit truncation and optional fixed-length padding. This is not Transformers processor/chat-template compatibility.
 - transform: supported native float32 operations; scripting, resize/crop and matrix multiplication are excluded from this recipe format for now.
 - masked_mean: attention-mask mean pooling over [batch, tokens, hidden] with int64 binary mask.
 - advanced only: cast, reshape, concat (float32/int64), drop, sample, repeat, if. Sample selects from the final vocabulary lane; temperature 0 is greedy. Sampling uses request-local RNG; CLI supports a seed. Repeat is bounded, with optional equality stop condition on one int64 value.
@@ -71,7 +71,7 @@ The host --threads ceiling bounds per-session threads. Defaults preserve ONNX Ru
 
 ## Artifacts
 
-Optional repository metadata records a Hugging Face org/name, immutable 40-character revision, and explicit files list. The runner verifies local files exist under the staged root; downloading and authenticating a snapshot is the responsibility of the artifact service. Include external weight sidecars in the list. Use a dedicated read-only artifact root and isolated container.
+Optional repository metadata records a Hugging Face org/name, immutable 40-character revision, and explicit files list. The runner verifies local files exist under the staged root; the separate stage command supports public repositories. Include external weight sidecars in the list. Use a dedicated read-only artifact root and isolated container.
 
 ## Examples
 

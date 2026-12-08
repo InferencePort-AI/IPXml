@@ -8,6 +8,6 @@ pub use json::{parse_inputs, json_outputs, finite_number};
 pub use ipxml_ui_core::{InputValue, OutputValue};
 
 pub mod recipe;
-mod wordpiece;
+mod tokenizer;
 
 pub mod artifacts;

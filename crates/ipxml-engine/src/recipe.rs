@@ -103,7 +103,7 @@ pub enum Step {
     Slice { source: String, output: String, axis: usize, start: usize, end: usize },
     Alias { source: String, output: String },
     MaskedMean { source: String, mask: String, output: String },
-    Tokenize { source: String, tokenizer: String, output: String, mask: String, token_type_ids: Option<String>, max_length: usize, #[serde(default)] pad_to_max: bool, #[serde(default = "yes")] special_tokens: bool },
+    Tokenize { source: String, pair: Option<String>, tokenizer: String, output: String, mask: String, token_type_ids: Option<String>, max_length: usize, #[serde(default)] pad_to_max: bool, pad_token: Option<String>, #[serde(default = "yes")] special_tokens: bool },
     Decode { source: String, tokenizer: String, output: String },
     Sample { source: String, output: String, #[serde(default)] temperature: f32, top_k: Option<usize>, top_p: Option<f32> },
     Repeat { count: usize, #[serde(default)] until: Option<Condition>, steps: Vec<Step> },
@@ -296,6 +296,7 @@ impl Recipe {
             let mut seen = HashSet::new();
             for file in &repo.files { ipxml_schema::validate_relative_path(file).map_err(anyhow::Error::msg)?; ensure!(seen.insert(file), "Duplicate artifact path"); }
             ensure!(self.models.values().all(|g| seen.contains(&g.path)), "All graph files must be declared in repository.files");
+            verify_tokenizer_files(&self.pipeline,&seen)?;
             for (file, hash) in &repo.sha256 {
                 ensure!(seen.contains(file) && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()), "Invalid artifact hash");
             }
@@ -340,7 +341,7 @@ fn safe_transform(op: &OpSpec) -> bool {
 pub struct RecipeRunner {
     pub recipe: Recipe,
     sessions: BTreeMap<String, Session>,
-    tokenizers: HashMap<String, super::wordpiece::WordPiece>,
+    tokenizers: HashMap<String, super::tokenizer::NativeTokenizer>,
 }
 
 impl RecipeRunner {
@@ -400,18 +401,18 @@ impl RecipeRunner {
         }
         let started = Instant::now();
         let mut execution = ExecutionState { remaining: self.recipe.limits.steps, deadline: started + Duration::from_millis(self.recipe.limits.timeout_ms), limit: self.recipe.limits.state_bytes, rng: StdRng::seed_from_u64(seed), timings: Vec::new() };
-        execute(&self.recipe.pipeline, &mut self.sessions, &self.tokenizers, &mut state, &mut execution)?;
+        execute(&self.recipe.pipeline, &mut self.sessions, &mut self.tokenizers, &mut state, &mut execution)?;
         let mut out = serde_json::Map::new();
         for (name, source) in &self.recipe.outputs { out.insert(name.clone(), export(get(&state,source)?)?); }
         Ok(json!({"outputs":out,"timing":{"total_ms":started.elapsed().as_secs_f64()*1000.0,"stages":execution.timings}}))
     }
 }
 
-fn collect_tokenizers(steps: &[Step], root: &Path, out: &mut HashMap<String, super::wordpiece::WordPiece>) -> Result<()> {
+fn collect_tokenizers(steps: &[Step], root: &Path, out: &mut HashMap<String, super::tokenizer::NativeTokenizer>) -> Result<()> {
     for step in steps {
         match step {
             Step::Tokenize { tokenizer, .. } | Step::Decode { tokenizer, .. } => {
-                if !out.contains_key(tokenizer) { out.insert(tokenizer.clone(), super::wordpiece::WordPiece::load(&read_bounded(&local_file(root,tokenizer)?, 32 * 1024 * 1024)?)?); }
+                if !out.contains_key(tokenizer) { out.insert(tokenizer.clone(), super::tokenizer::NativeTokenizer::load(&read_bounded(&local_file(root,tokenizer)?, 32 * 1024 * 1024)?)?); }
             }
             Step::Repeat { steps, .. } => collect_tokenizers(steps,root,out)?,
             Step::If { then, otherwise, .. } => { collect_tokenizers(then,root,out)?; collect_tokenizers(otherwise,root,out)?; }
@@ -442,7 +443,7 @@ impl ExecutionState {
     fn tick(&mut self) -> Result<()> { ensure!(self.remaining > 0 && Instant::now() <= self.deadline, "Recipe execution budget exceeded"); self.remaining -= 1; Ok(()) }
 }
 
-fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers: &HashMap<String, super::wordpiece::WordPiece>, state: &mut HashMap<String, Slot>, e: &mut ExecutionState) -> Result<()> {
+fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers: &mut HashMap<String, super::tokenizer::NativeTokenizer>, state: &mut HashMap<String, Slot>, e: &mut ExecutionState) -> Result<()> {
     for step in steps {
         e.tick()?;
         match step {
@@ -589,14 +590,15 @@ fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers:
                 }
                 put(state,output,from_float(pooled)?,e.limit)?;
             }
-            Step::Tokenize { source, tokenizer, output, mask, token_type_ids, max_length, pad_to_max, special_tokens } => {
+            Step::Tokenize { source, pair, tokenizer, output, mask, token_type_ids, max_length, pad_to_max, pad_token, special_tokens } => {
                 let text = get(state,source)?.text()?;
-                let (ids, attention) = tokenizers[tokenizer].encode(text,*max_length,*pad_to_max,*special_tokens)?;
-                let n = ids.len();
-                let ids = Slot::native(Tensor::from_array((vec![1,n],ids))?.into_dyn());
-                let attention = Slot::native(Tensor::from_array((vec![1,n],attention))?.into_dyn());
+                let second = pair.as_ref().map(|s| get(state,s)?.text()).transpose()?;
+                let encoded = tokenizers.get_mut(tokenizer).context("Tokenizer not loaded")?.encode(text,second,*max_length,*pad_to_max,pad_token.as_deref(),*special_tokens)?;
+                let n = encoded.ids.len();
+                let ids = Slot::native(Tensor::from_array((vec![1,n],encoded.ids))?.into_dyn());
+                let attention = Slot::native(Tensor::from_array((vec![1,n],encoded.mask))?.into_dyn());
                 put(state,output,ids,e.limit)?; put(state,mask,attention,e.limit)?;
-                if let Some(dest) = token_type_ids { put(state,dest,Slot::native(Tensor::from_array((vec![1,n],vec![0i64;n]))?.into_dyn()),e.limit)?; }
+                if let Some(dest) = token_type_ids { put(state,dest,Slot::native(Tensor::from_array((vec![1,n],encoded.types))?.into_dyn()),e.limit)?; }
             }
             Step::Decode { source, tokenizer, output } => {
                 let (_,ids) = get(state,source)?.tensor()?.try_extract_tensor::<i64>()?;
@@ -637,4 +639,16 @@ fn sample(logits: &[f32], temperature: f32, top_k: Option<usize>, top_p: Option<
     let total = weights.iter().sum::<f64>(); let mut pick = rng.gen_range(0.0..total);
     for (i,w) in weights.iter().enumerate() { if pick < *w { return Ok(ranked[i].0); } pick -= w; }
     Ok(ranked[weights.len()-1].0)
+}
+
+fn verify_tokenizer_files(steps: &[Step], files: &HashSet<&String>) -> Result<()> {
+    for step in steps {
+        match step {
+            Step::Tokenize { tokenizer, .. } | Step::Decode { tokenizer, .. } => ensure!(files.contains(tokenizer), "Tokenizer must be listed in repository.files"),
+            Step::Repeat { steps, .. } => verify_tokenizer_files(steps,files)?,
+            Step::If { then, otherwise, .. } => { verify_tokenizer_files(then,files)?; verify_tokenizer_files(otherwise,files)?; }
+            _ => {}
+        }
+    }
+    Ok(())
 }
