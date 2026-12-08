@@ -122,3 +122,11 @@ ipxml-recipe benchmark --recipe recipe.yaml --artifact-root /models/snapshot --i
 ```
 
 Benchmark reports measured startup, mean, p50/p95/p99 latency and serial warm throughput. It excludes HTTP transport and is not a GPU or concurrent load benchmark. Use release builds and target deployment hardware for performance comparisons.
+
+## Planning and automatic batching
+
+Startup validates that every referenced value is defined on all paths. For straight-line recipes, set reclaim_unused: true to reclaim variables after their last use. Aliases share immutable native values and are counted once in state accounting. The host can raise --max-state-bytes for large native caches (default 256 MiB, up to 8 GiB on 64-bit builds); CPU transformations and JSON exports retain smaller bounds. These limits are not total process RSS or GPU memory caps.
+
+Set batchable: true on a single stateless graph recipe with input shapes [0, fixed...] and dynamic axis-zero graph inputs/outputs. The model author must guarantee independent examples; the runtime does not infer that property. Start ipxml-serve with --batch-size 8 --batch-wait-ms 3. It groups bounded queued single-example requests, runs a combined graph invocation and splits outputs along axis zero. This is microbatching, not continuous LLM batching. Queue saturation returns 503. Requests containing invalid numeric values may fail their whole group.
+
+The generate operation handles a single sequence with declared decoder token/logit names, cache initial slots and present-output mappings, optional int64 attention-mask growth and position IDs, greedy or stochastic sampling, EOS and bounded token count. Prefill and model-specific initial cache shapes are expressed in preceding YAML steps. It does not infer unknown model cache layouts.

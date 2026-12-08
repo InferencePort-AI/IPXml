@@ -15,3 +15,5 @@ pub mod artifacts;
 mod media;
 
 mod plan;
+
+pub mod batch;

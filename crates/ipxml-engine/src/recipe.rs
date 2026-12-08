@@ -11,7 +11,7 @@ use rand::{Rng, SeedableRng, rngs::StdRng};
 
 const MAX_VALUES: usize = 256;
 const DEFAULT_HOST_BYTES: usize = 256 * 1024 * 1024;
-const MAX_BYTES: usize = 8 * 1024 * 1024 * 1024u64 as usize;
+const MAX_BYTES: usize = if usize::BITS >= 64 { (8u64 * 1024 * 1024 * 1024) as usize } else { 1024 * 1024 * 1024 };
 const MAX_NATIVE_ELEMENTS: usize = 512 * 1024 * 1024;
 const MAX_STEPS: usize = 4096;
 
@@ -33,6 +33,9 @@ pub struct Recipe {
     /// Opt-in last-use reclamation for straight-line recipes.
     #[serde(default)]
     pub reclaim_unused: bool,
+    /// Explicit opt-in for stateless single-graph automatic batching.
+    #[serde(default)]
+    pub batchable: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -107,6 +110,14 @@ pub enum Step {
     Emit { source: String, name: String },
     Infer { model: String, inputs: BTreeMap<String, String>, outputs: BTreeMap<String, String> },
     Parallel { graphs: Vec<Invocation> },
+    /// Standard single-sequence cached autoregressive decoding. Model-specific
+    /// prefill and initial state are expressed as preceding recipe steps.
+    Generate { model: String, token_input: String, initial_token: String, logits: String,
+        cache: BTreeMap<String, CacheBinding>, #[serde(default)] inputs: BTreeMap<String,String>,
+        attention: Option<AttentionBinding>, position: Option<PositionBinding>,
+        max_new_tokens: usize, #[serde(default)] eos: Vec<i64>, output: String,
+        #[serde(default)] temperature: f32, top_k: Option<usize>, top_p: Option<f32>,
+        emit: Option<String> },
     Transform { source: String, output: String, operations: Vec<OpSpec> },
     Cast { source: String, output: String, dtype: DType },
     Reshape { source: String, output: String, shape: Vec<usize> },
@@ -133,6 +144,15 @@ pub struct Invocation {
     pub inputs: BTreeMap<String, String>,
     pub outputs: BTreeMap<String, String>,
 }
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheBinding { pub initial: String, pub present: String }
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttentionBinding { pub input: String, pub initial: String }
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PositionBinding { pub input: String, pub start: String }
 fn yes() -> bool { true }
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -357,6 +377,7 @@ impl Recipe {
         let mut n = 0;
         validate_steps(&self.pipeline, self, 0, &mut n)?;
         super::plan::compile(self)?;
+        if self.batchable { super::batch::validate(self)?; }
         Ok(())
     }
 }
@@ -369,6 +390,16 @@ fn validate_steps(steps: &[Step], recipe: &Recipe, depth: usize, n: &mut usize) 
             Step::Infer { model, inputs, outputs } => {
                 ensure!(recipe.models.contains_key(model) && !inputs.is_empty() && !outputs.is_empty(), "Invalid graph invocation");
                 ensure!(outputs.values().collect::<HashSet<_>>().len() == outputs.len(), "Duplicate graph output slots");
+            }
+            Step::Generate { model, token_input, logits, cache, inputs, attention, position, max_new_tokens, eos, .. } => {
+                ensure!(recipe.models.contains_key(model) && (1..=2048).contains(max_new_tokens) && *max_new_tokens<=recipe.limits.steps,"Invalid generation model or token limit");
+                ensure!(!token_input.is_empty() && !logits.is_empty() && cache.len()<=128 && eos.len()<=64,"Invalid decoder mapping");
+                let mut names=HashSet::from([token_input.as_str()]);
+                for name in cache.keys().chain(inputs.keys()) { ensure!(names.insert(name),"Duplicate decoder input"); }
+                if let Some(a)=attention { ensure!(names.insert(&a.input),"Duplicate attention input"); }
+                if let Some(p)=position { ensure!(names.insert(&p.input),"Duplicate position input"); }
+                let mut present=HashSet::from([logits.as_str()]);
+                for c in cache.values() { ensure!(present.insert(&c.present),"Duplicate cache output"); }
             }
             Step::Parallel { graphs } => {
                 ensure!(recipe.advanced && (2..=8).contains(&graphs.len()), "Parallel requires advanced mode and 2..=8 graphs");
@@ -484,6 +515,14 @@ impl RecipeRunner {
         let mut tokenizers = HashMap::new();
         collect_tokenizers(&recipe.pipeline, &root, &mut tokenizers)?;
         verify_invocations(&recipe.pipeline, &sessions)?;
+        if recipe.batchable {
+            let Step::Infer {model,..}=&recipe.pipeline[0] else {unreachable!()};
+            let graph=&sessions[model];
+            for outlet in graph.inputs().iter().chain(graph.outputs().iter()) {
+                let ort::value::ValueType::Tensor{shape,..}=outlet.dtype() else {bail!("Batching requires dense tensors")};
+                ensure!(!shape.is_empty() && shape[0]==-1,"Batchable graph must expose dynamic batch axis on every input/output");
+            }
+        }
         Ok(Self { recipe, sessions, tokenizers, plan })
     }
 
@@ -550,6 +589,15 @@ fn verify_invocations(steps: &[Step], sessions: &BTreeMap<String, Session>) -> R
                 let s = &sessions[model];
                 ensure!(inputs.len() == s.inputs().len() && s.inputs().iter().all(|i| inputs.contains_key(i.name())), "Graph {model} input names do not match signature");
                 ensure!(outputs.keys().all(|name| s.outputs().iter().any(|o| o.name() == name)), "Graph {model} has unknown output");
+            }
+            Step::Generate { model,token_input,logits,cache,inputs,attention,position,.. } => {
+                let mut bindings=inputs.clone();
+                bindings.insert(token_input.clone(),String::new());
+                let mut outputs=BTreeMap::from([(logits.clone(),"logits".into())]);
+                for (name,c) in cache { bindings.insert(name.clone(),String::new()); outputs.insert(c.present.clone(),name.clone()); }
+                if let Some(a)=attention { bindings.insert(a.input.clone(),String::new()); }
+                if let Some(p)=position { bindings.insert(p.input.clone(),String::new()); }
+                verify_invocations(&[Step::Infer{model:model.clone(),inputs:bindings,outputs}],sessions)?;
             }
             Step::Parallel { graphs } => {
                 for g in graphs {
@@ -635,6 +683,65 @@ fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers:
                 drop(result);
                 for (dest, value) in selected { put(state,dest,value,e.limit)?; }
                 e.timings.push(json!({"model":model,"ms":now.elapsed().as_secs_f64()*1000.0}));
+            }
+            Step::Generate { model,token_input,initial_token,logits,cache,inputs,attention,position,max_new_tokens,eos,output,temperature,top_k,top_p,emit } => {
+                let mut token=get(state,initial_token)?.tensor()?.try_extract_tensor::<i64>()?.1.to_vec();
+                ensure!(token.len()==1,"Initial decoder token must contain one int64 value");
+                let mut cache_values=cache.iter().map(|(name,c)|{
+                    match get(state,&c.initial)? { Slot::Tensor(v)=>Ok((name.clone(),v.clone())),_=>bail!("Cache must be a tensor") }
+                }).collect::<Result<BTreeMap<_,_>>>()?;
+                let mut mask=attention.as_ref().map(|a|->Result<Vec<i64>>{
+                    let (shape,data)=get(state,&a.initial)?.tensor()?.try_extract_tensor::<i64>()?;
+                    ensure!(shape.len()==2 && shape[0]==1 && data.len()<=32768 && data.iter().all(|v|*v==0||*v==1),"Expected [1,sequence] int64 attention mask");
+                    Ok(data.to_vec())
+                }).transpose()?;
+                let mut pos=position.as_ref().map(|p|int_scalar(get(state,&p.start)?)).transpose()?;
+                let mut generated=Vec::new();
+                let session=sessions.get_mut(model).context("Missing decoder")?;
+                for _ in 0..*max_new_tokens {
+                    e.tick()?;
+                    let token_value=Tensor::from_array((vec![1,1],token.clone()))?.into_dyn();
+                    let mask_value=mask.as_ref().map(|m|Tensor::from_array((vec![1,m.len()],m.clone())).map(|t|t.into_dyn())).transpose()?;
+                    let pos_value=pos.map(|p|Tensor::from_array((vec![1,1],vec![p])).map(|t|t.into_dyn())).transpose()?;
+                    let mut args=vec![(token_input.as_str(),&token_value)];
+                    for (name,src) in inputs { args.push((name.as_str(),get(state,src)?.tensor()?)); }
+                    for (name,value) in &cache_values { args.push((name.as_str(),value.as_ref())); }
+                    if let (Some(a),Some(v))=(attention,&mask_value) {args.push((a.input.as_str(),v));}
+                    if let (Some(p),Some(v))=(position,&pos_value) {args.push((p.input.as_str(),v));}
+                    let started=Instant::now();
+                    let mut result=session.run_with_options(args,&*e.run_options)?;
+                    let value=result.remove(logits.as_str()).context("Missing decoder logits")?;
+                    // Sampling from the last sequence position; do not copy the whole logits tensor.
+                    let (shape,data)=value.try_extract_tensor::<f32>().context("Generation requires float32 logits")?;
+                    ensure!((shape.len()==2||shape.len()==3) && shape[0]==1,"Decoder logits must be [1,vocab] or [1,sequence,vocab]");
+                    let vocab=usize::try_from(*shape.last().context("Empty logits shape")?)?;
+                    ensure!(vocab>0 && vocab<=1_000_000 && data.len()>=vocab,"Invalid decoder vocabulary");
+                    let last=&data[data.len()-vocab..];
+                    ensure!(last.iter().all(|v|v.is_finite()),"Non-finite decoder logits");
+                    let id=sample(last,*temperature,*top_k,*top_p,&mut e.rng)? as i64;
+                    let mut next_cache=BTreeMap::new();
+                    let mut bytes=0usize;
+                    for (name,c) in cache {
+                        let slot=Slot::native(result.remove(c.present.as_str()).context("Missing present cache")?);
+                        bytes=bytes.checked_add(slot.bytes()?).context("Cache byte overflow")?;
+                        if let Slot::Tensor(v)=slot { next_cache.insert(name.clone(),v); }
+                    }
+                    // Count all still-live slots plus new cache, conservatively; host
+                    // memory controls are still required for temporary native allocations.
+                    for slot in state.values() { bytes=bytes.checked_add(slot.bytes()?).context("State byte overflow")?; }
+                    ensure!(bytes<=e.limit,"Generation cache exceeds state budget");
+                    drop(result);
+                    cache_values=next_cache;
+                    generated.push(id);
+                    e.timings.push(json!({"model":model,"ms":started.elapsed().as_secs_f64()*1000.0,"decode_step":generated.len()}));
+                    if let Some(name)=emit { (e.event_sink)(name,json!({"token_id":id,"index":generated.len()-1}))?; }
+                    if eos.contains(&id) {break;}
+                    token[0]=id;
+                    if let Some(m)=&mut mask { ensure!(m.len()<32768,"Attention length limit"); m.push(1); }
+                    if let Some(p)=&mut pos {*p=p.checked_add(1).context("Position overflow")?;}
+                }
+                let len=generated.len();
+                put(state,output,Slot::native(Tensor::from_array((vec![1,len],generated))?.into_dyn()),e.limit)?;
             }
             Step::Parallel { graphs } => {
                 // Each graph has an independent session and immutable inputs.

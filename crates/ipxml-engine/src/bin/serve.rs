@@ -37,6 +37,11 @@ struct Args {
     /// Maximum native retained recipe state per request (not process RSS).
     #[arg(long, default_value_t=256*1024*1024)]
     max_state_bytes: usize,
+    /// Opt-in microbatch size, only for recipes declaring batchable: true.
+    #[arg(long, default_value_t=1)]
+    batch_size: usize,
+    #[arg(long, default_value_t=3)]
+    batch_wait_ms: u64,
 }
 
 enum Worker { Legacy(PipelineRunner), Recipe(RecipeRunner) }
@@ -50,6 +55,7 @@ struct Deployment {
     workers: usize,
     api_key: String,
     started: Instant,
+    batch: Mutex<Option<tokio::sync::mpsc::Sender<BatchJob>>>,
 }
 
 fn error(status: StatusCode, code: &str, message: &str) -> Response {
@@ -89,11 +95,71 @@ async fn metadata(State(state): State<Arc<Deployment>>, headers: HeaderMap) -> R
     Json(metadata).into_response()
 }
 
+struct BatchJob { input:Value, reply:tokio::sync::oneshot::Sender<Result<Value,StatusCode>> }
+async fn batch_loop(state:Arc<Deployment>,mut rx:tokio::sync::mpsc::Receiver<BatchJob>,size:usize,wait_ms:u64) {
+    while let Some(first)=rx.recv().await {
+        let mut jobs=vec![first];
+        let deadline=tokio::time::Instant::now()+std::time::Duration::from_millis(wait_ms);
+        while jobs.len()<size {
+            match tokio::time::timeout_at(deadline,rx.recv()).await {
+                Ok(Some(job))=>jobs.push(job),
+                _=>break,
+            }
+        }
+        jobs.retain(|j|!j.reply.is_closed());
+        if jobs.is_empty(){continue;}
+        let permit=match state.permits.clone().try_acquire_owned(){
+            Ok(p)=>p,
+            Err(_)=>{for job in jobs{let _=job.reply.send(Err(StatusCode::SERVICE_UNAVAILABLE));}continue;}
+        };
+        let recovery=state.clone();let worker_state=state.clone();
+        let result=tokio::task::spawn_blocking(move||{
+            let _permit=permit;
+            let Definition::Recipe(recipe)=&worker_state.definition else {return};
+            // Validate each example separately so malformed requests do not poison
+            // the entire group; full dtype validation is still performed by runner.
+            let mut valid=Vec::new();
+            for job in jobs {
+                if ipxml_engine::batch::merge(recipe,std::slice::from_ref(&job.input)).is_err(){
+                    let _=job.reply.send(Err(StatusCode::BAD_REQUEST));
+                }else{valid.push(job);}
+            }
+            if valid.is_empty(){return;}
+            let inputs=valid.iter().map(|j|j.input.clone()).collect::<Vec<_>>();
+            let mut worker=match worker_state.pool.lock(){
+                Ok(mut p)=>match p.pop(){Some(w)=>w,None=>{worker_state.permits.close();return;}},
+                Err(_)=>{worker_state.permits.close();return;}
+            };
+            let out=match &mut worker{
+                Worker::Recipe(runner)=>ipxml_engine::batch::merge(recipe,&inputs).and_then(|v|runner.predict(&v,0)).and_then(|v|ipxml_engine::batch::split(v,valid.len())),
+                _=>Err(anyhow::anyhow!("Invalid batch worker"))
+            };
+            if let Ok(mut pool)=worker_state.pool.lock(){pool.push(worker)}else{worker_state.permits.close();}
+            match out{
+                Ok(rows)=>{for (job,row) in valid.into_iter().zip(rows){let _=job.reply.send(Ok(row));}}
+                Err(_)=>{for job in valid{let _=job.reply.send(Err(StatusCode::UNPROCESSABLE_ENTITY));}}
+            }
+        }).await;
+        if result.is_err(){recovery.permits.close();}
+    }
+}
+
 async fn predict(State(state): State<Arc<Deployment>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     if !authorized(&headers, &state.api_key) {
         return error(StatusCode::UNAUTHORIZED, "unauthorized", "Valid deployment bearer token required");
     }
     let request_start = Instant::now();
+    let batch=state.batch.lock().ok().and_then(|b|b.clone());
+    if let Some(batch)=batch {
+        let input=match serde_json::from_slice::<Value>(&body){Ok(v)=>v,Err(_)=>return error(StatusCode::BAD_REQUEST,"invalid_input","Expected JSON")};
+        let (reply,rx)=tokio::sync::oneshot::channel();
+        if batch.try_send(BatchJob{input,reply}).is_err(){return error(StatusCode::SERVICE_UNAVAILABLE,"capacity_exhausted","Batch queue full");}
+        return match rx.await {
+            Ok(Ok(mut value))=>{value["timing"]["request_ms"]=json!(request_start.elapsed().as_secs_f64()*1000.0);Json(value).into_response()},
+            Ok(Err(code))=>error(code,"prediction_failed","Batch prediction failed"),
+            Err(_)=>error(StatusCode::SERVICE_UNAVAILABLE,"not_ready","Batch worker unavailable"),
+        };
+    }
     let permit = match state.permits.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
@@ -247,6 +313,8 @@ async fn main() -> Result<()> {
         for _ in 1..args.workers { pool.push(Worker::Legacy(PipelineRunner::from_entries(&definition.models, Some(args.threads))?)); }
         (Definition::Legacy { app: definition.app, labels: definition.labels }, signatures, pool)
     };
+    if !(1..=32).contains(&args.batch_size) || args.batch_wait_ms>50 {bail!("Batch size 1..=32, wait 0..=50ms");}
+    if args.batch_size>1 && !matches!(&definition,Definition::Recipe(recipe) if recipe.batchable) {bail!("Batching requires batchable recipe");}
     let state = Arc::new(Deployment {
         definition,
         signatures,
@@ -255,7 +323,13 @@ async fn main() -> Result<()> {
         workers: args.workers,
         api_key,
         started,
+        batch:Mutex::new(None),
     });
+    if args.batch_size>1 {
+        let (tx,rx)=tokio::sync::mpsc::channel(args.batch_size*2);
+        *state.batch.lock().map_err(|_|anyhow::anyhow!("Batch init failed"))?=Some(tx);
+        tokio::spawn(batch_loop(state.clone(),rx,args.batch_size,args.batch_wait_ms));
+    }
     let router = Router::new()
         .route("/health/live", get(live))
         .route("/health/ready", get(ready))

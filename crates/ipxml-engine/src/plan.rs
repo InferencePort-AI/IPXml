@@ -78,6 +78,14 @@ fn dependencies(step:&Step)->(Vec<&str>,Vec<&str>) {
         Step::Decode{source,output,..}|Step::Sample{source,output,..}=>(vec![source],vec![output]),
         Step::Drop{source}|Step::Emit{source,..}=>(vec![source],vec![]),
         Step::Infer{inputs,outputs,..}=>(inputs.values().map(String::as_str).collect(),outputs.values().map(String::as_str).collect()),
+        Step::Generate{initial_token,cache,inputs,attention,position,output,..}=>{
+            let mut reads=vec![initial_token.as_str()];
+            reads.extend(cache.values().map(|c|c.initial.as_str()));
+            reads.extend(inputs.values().map(String::as_str));
+            if let Some(a)=attention {reads.push(&a.initial);}
+            if let Some(p)=position {reads.push(&p.start);}
+            (reads,vec![output])
+        }
         Step::Parallel{graphs}=>(graphs.iter().flat_map(|g|g.inputs.values().map(String::as_str)).collect(),graphs.iter().flat_map(|g|g.outputs.values().map(String::as_str)).collect()),
         Step::Concat{sources,output,..}=>(sources.iter().map(String::as_str).collect(),vec![output]),
         Step::Binary{left,right,output,..}=>(vec![left,right],vec![output]),
