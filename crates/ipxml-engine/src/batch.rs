@@ -9,7 +9,7 @@ pub fn validate(recipe:&Recipe)->Result<()> {
     let Step::Infer{inputs,outputs,..}=&recipe.pipeline[0] else {anyhow::bail!("Batchable recipe must contain only infer")};
     ensure!(inputs.values().all(|v|recipe.inputs.contains_key(v)) && recipe.outputs.values().all(|v|outputs.values().any(|o|o==v)),"Batchable graph must directly map declared tensors");
     for input in recipe.inputs.values() {
-        ensure!(!matches!(input.dtype,DType::String|DType::Bytes),"Batchable inputs must be numeric");
+        ensure!(!matches!(input.dtype,DType::String|DType::Bytes|DType::Messages),"Batchable inputs must be numeric");
         let shape=input.shape.as_ref().context("Batchable input needs declared shape")?;
         ensure!(!shape.is_empty() && shape[0]==0 && shape[1..].iter().all(|&d|d>0),"Batchable input shape must be [0,fixed...]");
     }

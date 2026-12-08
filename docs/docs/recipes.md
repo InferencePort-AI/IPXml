@@ -130,3 +130,11 @@ Startup validates that every referenced value is defined on all paths. For strai
 Set batchable: true on a single stateless graph recipe with input shapes [0, fixed...] and dynamic axis-zero graph inputs/outputs. The model author must guarantee independent examples; the runtime does not infer that property. Start ipxml-serve with --batch-size 8 --batch-wait-ms 3. It groups bounded queued single-example requests, runs a combined graph invocation and splits outputs along axis zero. This is microbatching, not continuous LLM batching. Queue saturation returns 503. Requests containing invalid numeric values may fail their whole group.
 
 The generate operation handles a single sequence with declared decoder token/logit names, cache initial slots and present-output mappings, optional int64 attention-mask growth and position IDs, greedy or stochastic sampling, EOS and bounded token count. Prefill and model-specific initial cache shapes are expressed in preceding YAML steps. It does not infer unknown model cache layouts.
+
+## Native audio and diffusion operations
+
+The speech path exposes stft (periodic Hann, radix-2 FFT, power spectrum, optional reflect centering), mel (HTK or Slaney scale; Slaney area normalization), and log_mel (log10 floor, optional dynamic range and Whisper-style affine scaling). Frame orientation is [frequency, time]. Only power-of-two FFT sizes are supported: common Whisper 400-point FFT configurations still need a general FFT implementation. These are primitives, not a claim of model parity.
+
+Diffusion recipes can build seeded normal noise, classifier-free guidance, and deterministic DDIM eta=0 steps with explicit cumulative alpha values and epsilon/sample/v_prediction modes. Other scheduler families and full diffusion workflows are not yet built in.
+
+Messages inputs accept a bounded array of system/user/assistant role and content objects. format_chat supports explicit ChatML and Llama 3 conventions, not arbitrary tokenizer_config.json Jinja templates. Set tokenization special_tokens appropriately to avoid duplicate delimiters.

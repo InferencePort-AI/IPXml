@@ -99,7 +99,7 @@ pub struct Input {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum DType { Float32, Float64, Float16, Bfloat16, Int64, Int32, Int8, Uint8, Bool, String, Bytes }
+pub enum DType { Float32, Float64, Float16, Bfloat16, Int64, Int32, Int8, Uint8, Bool, String, Bytes, Messages }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -130,6 +130,14 @@ pub enum Step {
     MaskedMean { source: String, mask: String, output: String },
     ImageDecode { source: String, output: String, width: usize, height: usize, #[serde(default)] layout: ImageLayout, #[serde(default)] color: ImageColor, #[serde(default)] filter: ImageFilter },
     AudioDecode { source: String, output: String, sample_rate: Option<u32> },
+    Stft { source: String, output: String, fft_size: usize, hop: usize, #[serde(default)] center: bool },
+    Mel { source: String, output: String, sample_rate: u32, fft_size: usize, bands: usize, #[serde(default)] min_hz: f32, max_hz: Option<f32>, #[serde(default)] slaney: bool },
+    LogMel { source: String, output: String, #[serde(default = "default_floor")] floor: f32, dynamic_range: Option<f32>, #[serde(default)] whisper_scale: bool },
+    Noise { output: String, shape: Vec<usize> },
+    Guidance { unconditioned: String, conditioned: String, output: String, scale: f32 },
+    Ddim { sample: String, prediction: String, output: String, alpha: f32, previous_alpha: f32, #[serde(default)] prediction_type: PredictionType },
+    /// Explicit chat formatting without arbitrary code or templates.
+    FormatChat { source: String, output: String, format: ChatFormat, #[serde(default)] generation_prompt: bool },
     Nms { boxes: String, scores: String, output: String, iou_threshold: f32, score_threshold: f32, max_output: usize },
     Tokenize { source: String, pair: Option<String>, tokenizer: String, output: String, mask: String, token_type_ids: Option<String>, max_length: usize, #[serde(default)] pad_to_max: bool, pad_token: Option<String>, #[serde(default = "yes")] special_tokens: bool },
     Decode { source: String, tokenizer: String, output: String },
@@ -154,6 +162,13 @@ pub struct AttentionBinding { pub input: String, pub initial: String }
 #[serde(deny_unknown_fields)]
 pub struct PositionBinding { pub input: String, pub start: String }
 fn yes() -> bool { true }
+fn default_floor()->f32 { 1e-10 }
+#[derive(Debug,Clone,Copy,Default,Deserialize,Serialize)]
+#[serde(rename_all="snake_case")]
+pub enum PredictionType { #[default] Epsilon, Sample, VPrediction }
+#[derive(Debug,Clone,Copy,Deserialize,Serialize)]
+#[serde(rename_all="snake_case")]
+pub enum ChatFormat { Chatml, Llama3 }
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Binary { Add, Sub, Mul, Div, Min, Max }
@@ -173,7 +188,7 @@ pub struct Condition { pub source: String, pub equals: i64 }
 
 /// Native typed, request-local values. Graph outputs are retained as native ORT
 /// values until an operation actually requires CPU materialization.
-enum Slot { Tensor(std::sync::Arc<DynValue>), Text(String), Bytes(std::sync::Arc<Vec<u8>>) }
+enum Slot { Tensor(std::sync::Arc<DynValue>), Text(String), Bytes(std::sync::Arc<Vec<u8>>), Messages(std::sync::Arc<Vec<super::processors::Message>>) }
 
 impl Slot {
     fn native(value: DynValue) -> Self { Self::Tensor(std::sync::Arc::new(value)) }
@@ -181,6 +196,7 @@ impl Slot {
         match self {
             Self::Text(s) => Ok(s.len()),
             Self::Bytes(b) => Ok(b.len()),
+            Self::Messages(m) => Ok(m.iter().map(|m|m.role.len()+m.content.len()).sum()),
             Self::Tensor(t) => {
                 use ort::value::ValueType;
                 let ValueType::Tensor { shape, .. } = t.dtype() else { bail!("Only dense tensors are supported") };
@@ -224,6 +240,11 @@ fn array_data<'a>(value: &'a Value, shape: Option<&[usize]>) -> Result<(Vec<usiz
 }
 
 fn make_tensor(dtype: DType, value: &Value, shape: Option<&[usize]>) -> Result<Slot> {
+    if dtype == DType::Messages {
+        let messages:Vec<super::processors::Message>=serde_json::from_value(value.clone())?;
+        super::processors::validate_messages(&messages)?;
+        return Ok(Slot::Messages(std::sync::Arc::new(messages)));
+    }
     if dtype == DType::Bytes {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
         let encoded = value.as_str().or_else(|| value.as_object().filter(|o| o.len()==1).and_then(|o| o.get("base64")).and_then(Value::as_str)).context("Expected base64 bytes")?;
@@ -257,14 +278,14 @@ fn make_tensor(dtype: DType, value: &Value, shape: Option<&[usize]>) -> Result<S
         DType::Int8 => tensor!(i8, |v: &Value| Ok(i8::try_from(v.as_i64().context("Expected int8")?)?)),
         DType::Uint8 => tensor!(u8, |v: &Value| Ok(u8::try_from(v.as_u64().context("Expected uint8")?)?)),
         DType::Bool => tensor!(bool, |v: &Value| v.as_bool().context("Expected bool")),
-        DType::String | DType::Bytes => unreachable!(),
+        DType::String | DType::Bytes | DType::Messages => unreachable!(),
     })
 }
 
 fn export(slot: &Slot) -> Result<Value> {
     let t = match slot {
         Slot::Text(s) => return Ok(json!(s)),
-        Slot::Bytes(_) => bail!("Raw binary output must be explicitly decoded before export"),
+        Slot::Bytes(_) | Slot::Messages(_) => bail!("Non-tensor input must be explicitly processed before export"),
         Slot::Tensor(t) => t
     };
     ensure!(slot.bytes()? <= 64 * 1024 * 1024,"Tensor too large for JSON export; retain it in native state");
@@ -304,7 +325,7 @@ fn put(state: &mut HashMap<String, Slot>, name: &str, slot: Slot, limit: usize) 
     ensure!(!name.is_empty() && name.len() <= 128, "Invalid slot name");
     let mut seen = HashSet::new();
     let total = std::iter::once(&slot).chain(state.iter().filter(|(k,_)| k.as_str()!=name).map(|(_,v)|v)).try_fold(0usize, |a,v| {
-        let id = match v { Slot::Tensor(t)=>Some(std::sync::Arc::as_ptr(t) as usize), Slot::Bytes(b)=>Some(std::sync::Arc::as_ptr(b) as usize), Slot::Text(_)=>None };
+        let id = match v { Slot::Tensor(t)=>Some(std::sync::Arc::as_ptr(t) as usize), Slot::Bytes(b)=>Some(std::sync::Arc::as_ptr(b) as usize), Slot::Messages(m)=>Some(std::sync::Arc::as_ptr(m) as usize), Slot::Text(_)=>None };
         if id.is_some_and(|id| !seen.insert(id)) { return Ok(a); }
         a.checked_add(v.bytes()?).context("State byte overflow")
     })?;
@@ -659,7 +680,7 @@ fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers:
             Step::Copy { source, output } | Step::Alias { source, output } => {
                 // Native immutable values can be aliased without a host copy. Rebinding
                 // a variable never mutates the storage referenced by another slot.
-                let slot = match get(state,source)? { Slot::Text(s) => Slot::Text(s.clone()), Slot::Tensor(t) => Slot::Tensor(t.clone()), Slot::Bytes(b) => Slot::Bytes(b.clone()) };
+                let slot = match get(state,source)? { Slot::Text(s) => Slot::Text(s.clone()), Slot::Tensor(t) => Slot::Tensor(t.clone()), Slot::Bytes(b) => Slot::Bytes(b.clone()), Slot::Messages(m)=>Slot::Messages(m.clone()) };
                 put(state,output,slot,e.limit)?;
             }
             Step::Emit { source, name } => {
@@ -792,7 +813,7 @@ fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers:
             }
             Step::Cast { source, output, dtype } => {
                 let mut v = export(get(state,source)?)?;
-                ensure!(v.is_object() && !matches!(dtype,DType::String|DType::Bytes), "Cast supports numeric tensors");
+                ensure!(v.is_object() && !matches!(dtype,DType::String|DType::Bytes|DType::Messages), "Cast supports numeric tensors");
                 v["dtype"] = serde_json::to_value(dtype)?;
                 if matches!(dtype,DType::Int64|DType::Int32|DType::Int8|DType::Uint8) {
                     for item in v["data"].as_array_mut().context("Missing data")? {
@@ -912,6 +933,48 @@ fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers:
             Step::AudioDecode { source, output, sample_rate } => {
                 let array = super::media::decode_audio(get(state,source)?.binary()?,*sample_rate)?;
                 put(state,output,from_float(array)?,e.limit)?;
+            }
+            Step::Stft {source,output,fft_size,hop,center}=>{
+                let arr=float_array(get(state,source)?)?;
+                put(state,output,from_float(super::processors::stft(&arr,*fft_size,*hop,*center)?)?,e.limit)?;
+            }
+            Step::Mel {source,output,sample_rate,fft_size,bands,min_hz,max_hz,slaney}=>{
+                let arr=float_array(get(state,source)?)?;
+                put(state,output,from_float(super::processors::mel(&arr,*sample_rate,*fft_size,*bands,*min_hz,*max_hz,*slaney)?)?,e.limit)?;
+            }
+            Step::LogMel {source,output,floor,dynamic_range,whisper_scale}=>{
+                let arr=float_array(get(state,source)?)?;
+                put(state,output,from_float(super::processors::log_mel(arr,*floor,*dynamic_range,*whisper_scale)?)?,e.limit)?;
+            }
+            Step::Noise {output,shape}=>{
+                let n=check_shape(shape)?;
+                let mut data=Vec::with_capacity(n);
+                while data.len()<n {
+                    let u=e.rng.gen_range(f64::MIN_POSITIVE..1.0f64);
+                    let v=e.rng.gen_range(0.0..std::f64::consts::TAU);
+                    let r=(-2.0*u.ln()).sqrt();
+                    data.push((r*v.cos()) as f32);
+                    if data.len()<n {data.push((r*v.sin()) as f32);}
+                }
+                put(state,output,from_float(ArrayD::from_shape_vec(IxDyn(shape),data)?)?,e.limit)?;
+            }
+            Step::Guidance {unconditioned,conditioned,output,scale}=>{
+                let a=float_array(get(state,unconditioned)?)?;
+                let b=float_array(get(state,conditioned)?)?;
+                ensure!(a.shape()==b.shape() && scale.is_finite(),"Invalid classifier-free guidance");
+                let arr=&a+&((&b-&a)* *scale);
+                put(state,output,from_float(arr)?,e.limit)?;
+            }
+            Step::Ddim {sample,prediction,output,alpha,previous_alpha,prediction_type}=>{
+                let x=float_array(get(state,sample)?)?;
+                let p=float_array(get(state,prediction)?)?;
+                let arr=super::processors::ddim(x,p,*alpha,*previous_alpha,*prediction_type)?;
+                put(state,output,from_float(arr)?,e.limit)?;
+            }
+            Step::FormatChat {source,output,format,generation_prompt}=>{
+                let Slot::Messages(messages)=get(state,source)? else {bail!("Expected messages input")};
+                let text=super::processors::format_chat(messages,*format,*generation_prompt)?;
+                put(state,output,Slot::Text(text),e.limit)?;
             }
             Step::Nms { boxes, scores, output, iou_threshold, score_threshold, max_output } => {
                 let boxes = float_array(get(state,boxes)?)?;

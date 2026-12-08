@@ -71,11 +71,11 @@ fn analyze(steps:&[Step],defined:&mut HashSet<String>,count:&mut usize)->Result<
 
 fn dependencies(step:&Step)->(Vec<&str>,Vec<&str>) {
     match step {
-        Step::Constant{output,..}|Step::Fill{output,..}=>(vec![],vec![output]),
+        Step::Constant{output,..}|Step::Fill{output,..}|Step::Noise{output,..}=>(vec![],vec![output]),
         Step::Copy{source,output}|Step::Alias{source,output}|Step::Transform{source,output,..}|
         Step::Cast{source,output,..}|Step::Reshape{source,output,..}|Step::ShapeOf{source,output}|
         Step::Slice{source,output,..}|Step::ImageDecode{source,output,..}|Step::AudioDecode{source,output,..}|
-        Step::Decode{source,output,..}|Step::Sample{source,output,..}=>(vec![source],vec![output]),
+        Step::Decode{source,output,..}|Step::Sample{source,output,..}|Step::Stft{source,output,..}|Step::Mel{source,output,..}|Step::LogMel{source,output,..}|Step::FormatChat{source,output,..}=>(vec![source],vec![output]),
         Step::Drop{source}|Step::Emit{source,..}=>(vec![source],vec![]),
         Step::Infer{inputs,outputs,..}=>(inputs.values().map(String::as_str).collect(),outputs.values().map(String::as_str).collect()),
         Step::Generate{initial_token,cache,inputs,attention,position,output,..}=>{
@@ -90,6 +90,8 @@ fn dependencies(step:&Step)->(Vec<&str>,Vec<&str>) {
         Step::Concat{sources,output,..}=>(sources.iter().map(String::as_str).collect(),vec![output]),
         Step::Binary{left,right,output,..}=>(vec![left,right],vec![output]),
         Step::MaskedMean{source,mask,output}=>(vec![source,mask],vec![output]),
+        Step::Guidance{unconditioned,conditioned,output,..}=>(vec![unconditioned,conditioned],vec![output]),
+        Step::Ddim{sample,prediction,output,..}=>(vec![sample,prediction],vec![output]),
         Step::Nms{boxes,scores,output,..}=>(vec![boxes,scores],vec![output]),
         Step::Tokenize{source,pair,output,mask,token_type_ids,..}=>{
             let mut r=vec![source.as_str()]; if let Some(p)=pair {r.push(p);}
