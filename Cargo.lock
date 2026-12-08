@@ -2348,8 +2348,11 @@ dependencies = [
  "ipxml-ui-core",
  "ndarray",
  "ort",
+ "rand",
  "rhai",
+ "serde",
  "serde_json",
+ "serde_yaml",
  "tokio",
 ]
 

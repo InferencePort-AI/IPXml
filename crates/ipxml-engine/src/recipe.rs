@@ -1,0 +1,548 @@
+//! Explicit, opt-in recipe language. All values and loop state are request-local.
+use std::{collections::{BTreeMap, HashMap, HashSet}, fs::File, io::Read, path::{Path, PathBuf}, time::{Duration, Instant}};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use ndarray::{ArrayD, IxDyn, Axis};
+use ort::{session::{Session, builder::GraphOptimizationLevel}, value::{DynValue, Tensor}};
+use ipxcs_core::{Tensor as CoreTensor, apply_ops};
+use ipxml_schema::OpSpec;
+use rand::{Rng, SeedableRng, rngs::StdRng};
+
+const MAX_VALUES: usize = 256;
+const MAX_BYTES: usize = 256 * 1024 * 1024;
+const MAX_STEPS: usize = 4096;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Recipe {
+    pub name: String,
+    pub recipe_version: u32,
+    pub models: BTreeMap<String, Graph>,
+    pub inputs: BTreeMap<String, Input>,
+    pub pipeline: Vec<Step>,
+    pub outputs: BTreeMap<String, String>,
+    #[serde(default)]
+    pub advanced: bool,
+    #[serde(default)]
+    pub limits: Limits,
+    #[serde(default)]
+    pub repository: Option<Repository>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Repository {
+    pub id: String,
+    pub revision: String,
+    pub files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Graph {
+    pub path: String,
+    #[serde(default)]
+    pub execution: Option<Execution>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Execution {
+    pub intra_threads: Option<usize>,
+    pub inter_threads: Option<usize>,
+    pub parallel: Option<bool>,
+    pub memory_pattern: Option<bool>,
+    pub deterministic: Option<bool>,
+    pub intra_spinning: Option<bool>,
+    pub inter_spinning: Option<bool>,
+    pub optimization: Option<Optimization>,
+    pub dimensions: BTreeMap<String, i64>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Optimization { Disabled, Basic, Extended, All }
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Limits { pub steps: usize, pub timeout_ms: u64, pub state_bytes: usize }
+
+impl Default for Limits {
+    fn default() -> Self { Self { steps: 1024, timeout_ms: 30_000, state_bytes: 128 * 1024 * 1024 } }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Input {
+    #[serde(rename = "type")]
+    pub dtype: DType,
+    pub shape: Option<Vec<usize>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DType { Float32, Float64, Int64, Int32, Int8, Uint8, Bool, String }
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Step {
+    Constant { output: String, value: Value, dtype: DType, shape: Option<Vec<usize>> },
+    Copy { source: String, output: String },
+    Drop { source: String },
+    Infer { model: String, inputs: BTreeMap<String, String>, outputs: BTreeMap<String, String> },
+    Transform { source: String, output: String, operations: Vec<OpSpec> },
+    Cast { source: String, output: String, dtype: DType },
+    Reshape { source: String, output: String, shape: Vec<usize> },
+    Concat { sources: Vec<String>, output: String, axis: usize },
+    MaskedMean { source: String, mask: String, output: String },
+    Tokenize { source: String, tokenizer: String, output: String, mask: String, token_type_ids: Option<String>, max_length: usize, #[serde(default)] pad_to_max: bool, #[serde(default = "yes")] special_tokens: bool },
+    Decode { source: String, tokenizer: String, output: String },
+    Sample { source: String, output: String, #[serde(default)] temperature: f32, top_k: Option<usize>, top_p: Option<f32> },
+    Repeat { count: usize, #[serde(default)] until: Option<Condition>, steps: Vec<Step> },
+    If { condition: Condition, then: Vec<Step>, #[serde(default)] otherwise: Vec<Step> },
+}
+fn yes() -> bool { true }
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Condition { pub source: String, pub equals: i64 }
+
+/// Native typed, request-local values. Graph outputs are retained as native ORT
+/// values until an operation actually requires CPU materialization.
+enum Slot { Tensor(DynValue), Text(String) }
+
+impl Slot {
+    fn bytes(&self) -> Result<usize> {
+        match self {
+            Self::Text(s) => Ok(s.len()),
+            Self::Tensor(t) => {
+                use ort::value::ValueType;
+                let ValueType::Tensor { shape, .. } = t.dtype() else { bail!("Only dense tensors are supported") };
+                let n = dims(shape)?;
+                // Conservative upper bound for supported numeric element widths.
+                Ok(n.checked_mul(8).context("Tensor byte overflow")?)
+            }
+        }
+    }
+    fn tensor(&self) -> Result<&DynValue> { match self { Self::Tensor(t) => Ok(t), _ => bail!("Expected tensor") } }
+    fn text(&self) -> Result<&str> { match self { Self::Text(s) => Ok(s), _ => bail!("Expected text") } }
+}
+
+fn dims(shape: &[i64]) -> Result<usize> {
+    let shape = shape.iter().map(|&x| usize::try_from(x).context("Invalid concrete dimension")).collect::<Result<Vec<_>>>()?;
+    // Empty sequence/cache tensors are useful; enforce rank and size regardless.
+    ensure!(shape.len() <= 8 && shape.iter().all(|&d| d <= crate::MAX_TENSOR_ELEMENTS), "Tensor dimensions exceed limits");
+    let n = shape.iter().try_fold(1usize, |a,b| a.checked_mul(*b)).context("Shape overflow")?;
+    ensure!(n <= crate::MAX_TENSOR_ELEMENTS, "Tensor element limit");
+    Ok(n)
+}
+fn check_shape(shape: &[usize]) -> Result<usize> {
+    dims(&shape.iter().map(|&x| i64::try_from(x).context("Dimension overflow")).collect::<Result<Vec<_>>>()?)
+}
+fn array_data<'a>(value: &'a Value, shape: Option<&[usize]>) -> Result<(Vec<usize>, Vec<&'a Value>)> {
+    if let Some(obj) = value.as_object() {
+        ensure!(obj.keys().all(|k| ["shape","data","dtype"].contains(&k.as_str())), "Invalid tensor object");
+        let dims: Vec<usize> = serde_json::from_value(obj.get("shape").context("Missing shape")?.clone())?;
+        if let Some(s) = shape { ensure!(s.len() == dims.len() && s.iter().zip(&dims).all(|(&a,&b)| a == 0 || a == b), "Input shape mismatch"); }
+        let data = obj.get("data").and_then(Value::as_array).context("Missing data")?;
+        ensure!(check_shape(&dims)? == data.len(), "Shape/data length mismatch");
+        return Ok((dims, data.iter().collect()));
+    }
+    let data = if let Some(a) = value.as_array() { a.iter().collect::<Vec<_>>() } else { vec![value] };
+    let shape = shape.map(|s| s.to_vec()).unwrap_or_else(|| if value.is_array() { vec![data.len()] } else { vec![] });
+    ensure!(check_shape(&shape)? == data.len(), "Shape/data length mismatch; supply explicit dynamic shape");
+    Ok((shape, data))
+}
+
+fn make_tensor(dtype: DType, value: &Value, shape: Option<&[usize]>) -> Result<Slot> {
+    if dtype == DType::String {
+        let s = value.as_str().context("Expected string")?;
+        ensure!(s.len() <= 1024 * 1024, "String exceeds byte limit");
+        return Ok(Slot::Text(s.into()));
+    }
+    if let Some(declared) = value.get("dtype") {
+        ensure!(serde_json::to_value(dtype)? == *declared, "Tensor dtype mismatch");
+    }
+    let (shape, data) = array_data(value, shape)?;
+    macro_rules! tensor {
+        ($ty:ty, $convert:expr) => {{
+            let vals = data.iter().map(|v| ($convert)(v)).collect::<Result<Vec<$ty>>>()?;
+            Slot::Tensor(Tensor::from_array((shape, vals))?.into_dyn())
+        }};
+    }
+    Ok(match dtype {
+        DType::Float32 => tensor!(f32, |v: &Value| { let x = v.as_f64().context("Expected number")? as f32; ensure!(x.is_finite(), "Non-finite float32"); Ok(x) }),
+        DType::Float64 => tensor!(f64, |v: &Value| v.as_f64().filter(|v| v.is_finite()).context("Expected finite number")),
+        DType::Int64 => tensor!(i64, |v: &Value| v.as_i64().context("Expected int64")),
+        DType::Int32 => tensor!(i32, |v: &Value| Ok(i32::try_from(v.as_i64().context("Expected int32")?)?)),
+        DType::Int8 => tensor!(i8, |v: &Value| Ok(i8::try_from(v.as_i64().context("Expected int8")?)?)),
+        DType::Uint8 => tensor!(u8, |v: &Value| Ok(u8::try_from(v.as_u64().context("Expected uint8")?)?)),
+        DType::Bool => tensor!(bool, |v: &Value| v.as_bool().context("Expected bool")),
+        DType::String => unreachable!(),
+    })
+}
+
+fn export(slot: &Slot) -> Result<Value> {
+    let t = match slot { Slot::Text(s) => return Ok(json!(s)), Slot::Tensor(t) => t };
+    macro_rules! extract {
+        ($ty:ty, $name:literal) => {
+            if let Ok((shape, data)) = t.try_extract_tensor::<$ty>() {
+                dims(shape)?;
+                return Ok(json!({"dtype": $name, "shape": shape.to_vec(), "data": data}));
+            }
+        };
+    }
+    if let Ok((shape, data)) = t.try_extract_tensor::<f32>() {
+        dims(shape)?; ensure!(data.iter().all(|x| x.is_finite()), "Non-finite float output");
+        return Ok(json!({"dtype":"float32","shape":shape.to_vec(),"data":data}));
+    }
+    if let Ok((shape, data)) = t.try_extract_tensor::<f64>() {
+        dims(shape)?; ensure!(data.iter().all(|x| x.is_finite()), "Non-finite float output");
+        return Ok(json!({"dtype":"float64","shape":shape.to_vec(),"data":data}));
+    }
+    extract!(i64, "int64"); extract!(i32, "int32"); extract!(i8, "int8"); extract!(u8, "uint8"); extract!(bool, "bool");
+    bail!("Unsupported output tensor dtype")
+}
+
+fn get<'a>(state: &'a HashMap<String, Slot>, name: &str) -> Result<&'a Slot> {
+    state.get(name).with_context(|| format!("Unknown value {name}"))
+}
+
+fn put(state: &mut HashMap<String, Slot>, name: &str, slot: Slot, limit: usize) -> Result<()> {
+    ensure!(!name.is_empty() && name.len() <= 128, "Invalid slot name");
+    let total = state.iter().filter(|(k,_)| k.as_str() != name).try_fold(slot.bytes()?, |a,(_,v)| {
+        a.checked_add(v.bytes()?).context("State byte overflow")
+    })?;
+    ensure!(total <= limit && (state.contains_key(name) || state.len() < MAX_VALUES), "Recipe state limit");
+    state.insert(name.to_owned(), slot);
+    Ok(())
+}
+fn float_array(slot: &Slot) -> Result<ArrayD<f32>> {
+    let t = slot.tensor()?;
+    let (shape, data) = t.try_extract_tensor::<f32>().context("Operation requires float32; use explicit cast")?;
+    dims(shape)?;
+    let shape = shape.iter().map(|&x| x as usize).collect::<Vec<_>>();
+    Ok(ArrayD::from_shape_vec(IxDyn(&shape), data.to_vec())?)
+}
+fn from_float(data: ArrayD<f32>) -> Result<Slot> {
+    check_shape(data.shape())?;
+    ensure!(data.iter().all(|x| x.is_finite()), "Non-finite transform");
+    Ok(Slot::Tensor(Tensor::from_array(data)?.into_dyn()))
+}
+fn int_scalar(slot: &Slot) -> Result<i64> {
+    let (_, data) = slot.tensor()?.try_extract_tensor::<i64>().context("Condition requires int64")?;
+    ensure!(data.len() == 1, "Condition requires one element");
+    Ok(data[0])
+}
+fn condition(state: &HashMap<String, Slot>, c: &Condition) -> Result<bool> { Ok(int_scalar(get(state,&c.source)?)? == c.equals) }
+
+fn local_file(root: &Path, relative: &str) -> Result<PathBuf> {
+    ipxml_schema::validate_relative_path(relative).map_err(anyhow::Error::msg)?;
+    let p = root.join(relative).canonicalize().with_context(|| format!("Resolve artifact {relative}"))?;
+    ensure!(p.starts_with(root) && p.is_file(), "Artifact outside root or not regular file");
+    Ok(p)
+}
+
+fn read_bounded(path: &Path, limit: u64) -> Result<String> {
+    let mut s = String::new();
+    File::open(path)?.take(limit + 1).read_to_string(&mut s)?;
+    ensure!(s.len() as u64 <= limit, "Artifact exceeds read limit");
+    Ok(s)
+}
+
+pub fn read_recipe(path: &Path) -> Result<Recipe> {
+    let recipe: Recipe = serde_yaml::from_str(&read_bounded(path, 1024 * 1024)?)?;
+    recipe.validate()?;
+    Ok(recipe)
+}
+
+impl Recipe {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.recipe_version == 1 && !self.name.trim().is_empty(), "Unsupported or unnamed recipe");
+        ensure!(!self.models.is_empty() && self.models.len() <= 32 && !self.inputs.is_empty() && !self.outputs.is_empty(), "Invalid graph/input/output count");
+        ensure!(self.inputs.len() <= MAX_VALUES && self.outputs.len() <= MAX_VALUES, "Too many inputs or outputs");
+        ensure!((1..=MAX_STEPS).contains(&self.limits.steps) && (1..=120_000).contains(&self.limits.timeout_ms) &&
+            (1..=MAX_BYTES).contains(&self.limits.state_bytes), "Invalid recipe limits");
+        for graph in self.models.values() {
+            ipxml_schema::validate_relative_path(&graph.path).map_err(anyhow::Error::msg)?;
+            ensure!(self.advanced || graph.execution.is_none(), "Graph execution overrides require advanced: true");
+        }
+        if let Some(repo) = &self.repository {
+            ensure!(repo.id.split('/').count() == 2 && repo.id.split('/').all(|s| !s.is_empty() && s != "." && s != ".." && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))), "Invalid Hugging Face repository id");
+            ensure!(repo.revision.len() == 40 && repo.revision.bytes().all(|b| b.is_ascii_hexdigit()), "Repository revision must be an immutable commit SHA");
+            ensure!(!repo.files.is_empty() && repo.files.len() <= 1024, "Invalid artifact file list");
+            let mut seen = HashSet::new();
+            for file in &repo.files { ipxml_schema::validate_relative_path(file).map_err(anyhow::Error::msg)?; ensure!(seen.insert(file), "Duplicate artifact path"); }
+            ensure!(self.models.values().all(|g| seen.contains(&g.path)), "All graph files must be declared in repository.files");
+        }
+        let mut n = 0;
+        validate_steps(&self.pipeline, self, 0, &mut n)?;
+        Ok(())
+    }
+}
+
+fn validate_steps(steps: &[Step], recipe: &Recipe, depth: usize, n: &mut usize) -> Result<()> {
+    ensure!(depth <= 8, "Nested execution limit");
+    for step in steps {
+        *n += 1; ensure!(*n <= MAX_STEPS, "Too many declared steps");
+        match step {
+            Step::Infer { model, inputs, outputs } => {
+                ensure!(recipe.models.contains_key(model) && !inputs.is_empty() && !outputs.is_empty(), "Invalid graph invocation");
+                ensure!(outputs.values().collect::<HashSet<_>>().len() == outputs.len(), "Duplicate graph output slots");
+            }
+            Step::Repeat { count, steps, .. } => { ensure!(recipe.advanced && *count > 0 && *count <= recipe.limits.steps, "Repeat requires advanced mode and bounded count"); validate_steps(steps, recipe, depth + 1, n)?; }
+            Step::If { then, otherwise, .. } => { ensure!(recipe.advanced, "If requires advanced mode"); validate_steps(then, recipe, depth + 1, n)?; validate_steps(otherwise, recipe, depth + 1, n)?; }
+            Step::Drop { .. } | Step::Cast { .. } | Step::Reshape { .. } | Step::Concat { .. } | Step::Sample { .. } => ensure!(recipe.advanced, "Low-level operation requires advanced: true"),
+            Step::Tokenize { max_length, tokenizer, .. } => {
+                ensure!((1..=32768).contains(max_length), "Invalid tokenizer length");
+                ipxml_schema::validate_relative_path(tokenizer).map_err(anyhow::Error::msg)?;
+            }
+            Step::Decode { tokenizer, .. } => ipxml_schema::validate_relative_path(tokenizer).map_err(anyhow::Error::msg)?,
+            Step::Transform { operations, .. } => {
+                ensure!(operations.len() <= 64 && operations.iter().all(safe_transform), "Unsupported or unbounded recipe transform");
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+// No embedded scripting in the new recipe interpreter. Native ops only.
+fn safe_transform(op: &OpSpec) -> bool {
+    !matches!(op, OpSpec::Expr { .. } | OpSpec::ApplyIf { .. } | OpSpec::Resize { .. } | OpSpec::CenterCrop { .. } | OpSpec::MatMul { .. })
+}
+
+pub struct RecipeRunner {
+    pub recipe: Recipe,
+    sessions: BTreeMap<String, Session>,
+    tokenizers: HashMap<String, super::wordpiece::WordPiece>,
+}
+
+impl RecipeRunner {
+    pub fn new(recipe: Recipe, root: &Path, thread_ceiling: usize) -> Result<Self> {
+        recipe.validate()?;
+        ensure!((1..=128).contains(&thread_ceiling), "Invalid thread ceiling");
+        let root = root.canonicalize()?;
+        if let Some(repo) = &recipe.repository { for file in &repo.files { local_file(&root,file)?; } }
+        let mut sessions = BTreeMap::new();
+        for (id, graph) in &recipe.models {
+            let mut builder = Session::builder()?;
+            let opts = graph.execution.clone().unwrap_or_default();
+            let intra = opts.intra_threads.unwrap_or(thread_ceiling);
+            let inter = opts.inter_threads.unwrap_or(1);
+            ensure!((1..=thread_ceiling).contains(&intra) && (1..=thread_ceiling).contains(&inter), "Graph threads exceed host ceiling");
+            macro_rules! configure { ($method:ident, $value:expr) => { builder = builder.$method($value).map_err(|e| anyhow!("Configure {}: {e}", stringify!($method)))?; } }
+            configure!(with_intra_threads, intra); configure!(with_inter_threads, inter);
+            if let Some(v) = opts.parallel { configure!(with_parallel_execution, v); }
+            if let Some(v) = opts.memory_pattern { configure!(with_memory_pattern, v); }
+            if let Some(v) = opts.deterministic { configure!(with_deterministic_compute, v); }
+            if let Some(v) = opts.intra_spinning { configure!(with_intra_op_spinning, v); }
+            if let Some(v) = opts.inter_spinning { configure!(with_inter_op_spinning, v); }
+            if let Some(v) = opts.optimization {
+                let level = match v { Optimization::Disabled => GraphOptimizationLevel::Disable, Optimization::Basic => GraphOptimizationLevel::Level1, Optimization::Extended => GraphOptimizationLevel::Level2, Optimization::All => GraphOptimizationLevel::Level3 };
+                configure!(with_optimization_level, level);
+            }
+            for (dimension, size) in opts.dimensions { ensure!(size > 0, "Dimension override must be positive"); builder = builder.with_dimension_override(dimension, size).map_err(|e| anyhow!("Dimension override: {e}"))?; }
+            let session = builder.commit_from_file(local_file(&root,&graph.path)?)?;
+            sessions.insert(id.clone(), session);
+        }
+        let mut tokenizers = HashMap::new();
+        collect_tokenizers(&recipe.pipeline, &root, &mut tokenizers)?;
+        verify_invocations(&recipe.pipeline, &sessions)?;
+        Ok(Self { recipe, sessions, tokenizers })
+    }
+
+    pub fn predict(&mut self, raw: &Value, seed: u64) -> Result<Value> {
+        let raw = raw.as_object().context("Expected object keyed by input id")?;
+        ensure!(raw.len() == self.recipe.inputs.len(), "Incorrect input count");
+        let mut state = HashMap::new();
+        for (name, input) in &self.recipe.inputs {
+            let v = raw.get(name).with_context(|| format!("Missing input {name}"))?;
+            put(&mut state, name, make_tensor(input.dtype, v, input.shape.as_deref())?, self.recipe.limits.state_bytes)?;
+        }
+        let started = Instant::now();
+        let mut execution = ExecutionState { remaining: self.recipe.limits.steps, deadline: started + Duration::from_millis(self.recipe.limits.timeout_ms), limit: self.recipe.limits.state_bytes, rng: StdRng::seed_from_u64(seed), timings: Vec::new() };
+        execute(&self.recipe.pipeline, &mut self.sessions, &self.tokenizers, &mut state, &mut execution)?;
+        let mut out = serde_json::Map::new();
+        for (name, source) in &self.recipe.outputs { out.insert(name.clone(), export(get(&state,source)?)?); }
+        Ok(json!({"outputs":out,"timing":{"total_ms":started.elapsed().as_secs_f64()*1000.0,"stages":execution.timings}}))
+    }
+}
+
+fn collect_tokenizers(steps: &[Step], root: &Path, out: &mut HashMap<String, super::wordpiece::WordPiece>) -> Result<()> {
+    for step in steps {
+        match step {
+            Step::Tokenize { tokenizer, .. } | Step::Decode { tokenizer, .. } => {
+                if !out.contains_key(tokenizer) { out.insert(tokenizer.clone(), super::wordpiece::WordPiece::load(&read_bounded(&local_file(root,tokenizer)?, 32 * 1024 * 1024)?)?); }
+            }
+            Step::Repeat { steps, .. } => collect_tokenizers(steps,root,out)?,
+            Step::If { then, otherwise, .. } => { collect_tokenizers(then,root,out)?; collect_tokenizers(otherwise,root,out)?; }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn verify_invocations(steps: &[Step], sessions: &BTreeMap<String, Session>) -> Result<()> {
+    for step in steps {
+        match step {
+            Step::Infer { model, inputs, outputs } => {
+                let s = &sessions[model];
+                ensure!(inputs.len() == s.inputs().len() && s.inputs().iter().all(|i| inputs.contains_key(i.name())), "Graph {model} input names do not match signature");
+                ensure!(outputs.keys().all(|name| s.outputs().iter().any(|o| o.name() == name)), "Graph {model} has unknown output");
+            }
+            Step::Repeat { steps, .. } => verify_invocations(steps,sessions)?,
+            Step::If { then, otherwise, .. } => { verify_invocations(then,sessions)?; verify_invocations(otherwise,sessions)?; }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+struct ExecutionState { remaining: usize, deadline: Instant, limit: usize, rng: StdRng, timings: Vec<Value> }
+impl ExecutionState {
+    fn tick(&mut self) -> Result<()> { ensure!(self.remaining > 0 && Instant::now() <= self.deadline, "Recipe execution budget exceeded"); self.remaining -= 1; Ok(()) }
+}
+
+fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers: &HashMap<String, super::wordpiece::WordPiece>, state: &mut HashMap<String, Slot>, e: &mut ExecutionState) -> Result<()> {
+    for step in steps {
+        e.tick()?;
+        match step {
+            Step::Constant { output, value, dtype, shape } => put(state,output,make_tensor(*dtype,value,shape.as_deref())?,e.limit)?,
+            Step::Copy { source, output } => {
+                let v = export(get(state,source)?)?;
+                let dtype = if v.is_string() { DType::String } else { serde_json::from_value(v["dtype"].clone())? };
+                let slot = make_tensor(dtype,&v,None)?;
+                put(state,output,slot,e.limit)?;
+            }
+            Step::Drop { source } => { ensure!(state.remove(source).is_some(), "Unknown drop source"); }
+            Step::Infer { model, inputs, outputs } => {
+                let session = sessions.get_mut(model).context("Missing graph")?;
+                let now = Instant::now();
+                // Borrow native values directly, including int64 tokens and recurrent state.
+                let values = inputs.iter().map(|(name,slot)| Ok((name.as_str(), get(state,slot)?.tensor()?))).collect::<Result<Vec<_>>>()?;
+                let mut result = session.run(values)?;
+                let mut selected = Vec::new();
+                for (name, dest) in outputs {
+                    let value = result.remove(name).with_context(|| format!("Missing graph output {name}"))?;
+                    selected.push((dest, Slot::Tensor(value)));
+                }
+                drop(result);
+                for (dest, value) in selected { put(state,dest,value,e.limit)?; }
+                e.timings.push(json!({"model":model,"ms":now.elapsed().as_secs_f64()*1000.0}));
+            }
+            Step::Transform { source, output, operations } => {
+                let mut tensor = CoreTensor::new(float_array(get(state,source)?)?);
+                for op in operations { tensor = apply_ops(tensor, std::slice::from_ref(op))?; check_shape(tensor.shape())?; }
+                put(state,output,from_float(tensor.into_data())?,e.limit)?;
+            }
+            Step::Cast { source, output, dtype } => {
+                let mut v = export(get(state,source)?)?;
+                ensure!(v.is_object() && *dtype != DType::String, "Cast supports numeric tensors");
+                v["dtype"] = serde_json::to_value(dtype)?;
+                if matches!(dtype,DType::Int64|DType::Int32|DType::Int8|DType::Uint8) {
+                    for item in v["data"].as_array_mut().context("Missing data")? {
+                        if !item.is_i64() && !item.is_u64() {
+                            let n = item.as_f64().context("Expected numeric value")?;
+                            ensure!(n.is_finite() && n.fract() == 0.0 && n >= i64::MIN as f64 && n < -(i64::MIN as f64), "Cast would lose integer precision");
+                            *item = json!(n as i64);
+                        }
+                    }
+                }
+                put(state,output,make_tensor(*dtype,&v,None)?,e.limit)?;
+            }
+            Step::Reshape { source, output, shape } => {
+                let mut v = export(get(state,source)?)?;
+                let dtype = serde_json::from_value(v["dtype"].clone())?;
+                v["shape"] = json!(shape);
+                put(state,output,make_tensor(dtype,&v,None)?,e.limit)?;
+            }
+            Step::Concat { sources, output, axis } => {
+                ensure!(!sources.is_empty() && sources.len() <= 32, "Invalid concat sources");
+                // Exact int64 concatenation along axis 1 supports token accumulation.
+                let first = get(state,&sources[0])?.tensor()?;
+                let slot = if first.try_extract_tensor::<i64>().is_ok() {
+                    let arrays = sources.iter().map(|s| {
+                        let (shape,data) = get(state,s)?.tensor()?.try_extract_tensor::<i64>()?;
+                        dims(shape)?;
+                        Ok(ArrayD::from_shape_vec(IxDyn(&shape.iter().map(|&x| x as usize).collect::<Vec<_>>()),data.to_vec())?)
+                    }).collect::<Result<Vec<_>>>()?;
+                    ensure!(*axis < arrays[0].ndim(), "Concat axis out of bounds");
+                    let total = arrays.iter().try_fold(0usize, |a,v| a.checked_add(v.len()).context("Concat size overflow"))?;
+                    ensure!(total <= crate::MAX_TENSOR_ELEMENTS, "Concat size limit");
+                    let views = arrays.iter().map(|a| a.view()).collect::<Vec<_>>();
+                    Slot::Tensor(Tensor::from_array(ndarray::concatenate(Axis(*axis),&views)?)?.into_dyn())
+                } else {
+                    let arrays = sources.iter().map(|s| float_array(get(state,s)?)).collect::<Result<Vec<_>>>()?;
+                    ensure!(*axis < arrays[0].ndim(), "Concat axis out of bounds");
+                    let total = arrays.iter().try_fold(0usize, |a,v| a.checked_add(v.len()).context("Concat size overflow"))?;
+                    ensure!(total <= crate::MAX_TENSOR_ELEMENTS, "Concat size limit");
+                    from_float(ndarray::concatenate(Axis(*axis),&arrays.iter().map(|a| a.view()).collect::<Vec<_>>())?)?
+                };
+                put(state,output,slot,e.limit)?;
+            }
+            Step::MaskedMean { source, mask, output } => {
+                let x = float_array(get(state,source)?)?;
+                ensure!(x.ndim() == 3, "Masked mean expects [batch, tokens, hidden]");
+                let (shape, m) = get(state,mask)?.tensor()?.try_extract_tensor::<i64>()?;
+                let (b,t,h) = (x.shape()[0],x.shape()[1],x.shape()[2]);
+                ensure!(shape.to_vec() == vec![b as i64,t as i64] && m.iter().all(|&v| v==0 || v==1), "Invalid attention mask");
+                let mut pooled = ArrayD::<f32>::zeros(IxDyn(&[b,h]));
+                for bi in 0..b {
+                    let mut count = 0;
+                    for ti in 0..t { if m[bi*t+ti] == 1 { count += 1; for hi in 0..h { pooled[[bi,hi]] += x[[bi,ti,hi]]; } } }
+                    ensure!(count > 0, "Empty attention mask");
+                    for hi in 0..h { pooled[[bi,hi]] /= count as f32; }
+                }
+                put(state,output,from_float(pooled)?,e.limit)?;
+            }
+            Step::Tokenize { source, tokenizer, output, mask, token_type_ids, max_length, pad_to_max, special_tokens } => {
+                let text = get(state,source)?.text()?;
+                let (ids, attention) = tokenizers[tokenizer].encode(text,*max_length,*pad_to_max,*special_tokens)?;
+                let n = ids.len();
+                let ids = Slot::Tensor(Tensor::from_array((vec![1,n],ids))?.into_dyn());
+                let attention = Slot::Tensor(Tensor::from_array((vec![1,n],attention))?.into_dyn());
+                put(state,output,ids,e.limit)?; put(state,mask,attention,e.limit)?;
+                if let Some(dest) = token_type_ids { put(state,dest,Slot::Tensor(Tensor::from_array((vec![1,n],vec![0i64;n]))?.into_dyn()),e.limit)?; }
+            }
+            Step::Decode { source, tokenizer, output } => {
+                let (_,ids) = get(state,source)?.tensor()?.try_extract_tensor::<i64>()?;
+                let text = tokenizers[tokenizer].decode(ids)?;
+                put(state,output,Slot::Text(text),e.limit)?;
+            }
+            Step::Sample { source, output, temperature, top_k, top_p } => {
+                let arr = float_array(get(state,source)?)?;
+                let vocab = *arr.shape().last().context("Expected logits")?;
+                ensure!(vocab > 0 && arr.len() >= vocab && arr.iter().all(|v| v.is_finite()), "Invalid logits");
+                let all = arr.iter().copied().collect::<Vec<_>>();
+                let token = sample(&all[all.len()-vocab..],*temperature,*top_k,*top_p,&mut e.rng)?;
+                put(state,output,Slot::Tensor(Tensor::from_array((vec![1,1],vec![token as i64]))?.into_dyn()),e.limit)?;
+            }
+            Step::Repeat { count, until, steps } => { for _ in 0..*count { e.tick()?; execute(steps,sessions,tokenizers,state,e)?; if let Some(c) = until { if condition(state,c)? { break; } } } }
+            Step::If { condition: c, then, otherwise } => { let chosen = if condition(state,c)? { then } else { otherwise }; execute(chosen,sessions,tokenizers,state,e)?; }
+        }
+        ensure!(Instant::now() <= e.deadline, "Recipe execution deadline exceeded");
+    }
+    Ok(())
+}
+
+fn sample(logits: &[f32], temperature: f32, top_k: Option<usize>, top_p: Option<f32>, rng: &mut StdRng) -> Result<usize> {
+    ensure!(temperature.is_finite() && temperature >= 0.0, "Invalid temperature");
+    if let Some(p) = top_p { ensure!(p.is_finite() && p > 0.0 && p <= 1.0, "Invalid top_p"); }
+    if let Some(k) = top_k { ensure!(k > 0 && k <= logits.len(), "Invalid top_k"); }
+    let mut ranked = logits.iter().copied().enumerate().collect::<Vec<_>>();
+    ranked.sort_by(|a,b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    if temperature == 0.0 { return Ok(ranked[0].0); }
+    ranked.truncate(top_k.unwrap_or(ranked.len()));
+    let max = ranked[0].1 as f64;
+    let mut weights = ranked.iter().map(|(_,v)| ((*v as f64-max)/temperature as f64).exp()).collect::<Vec<_>>();
+    if let Some(p) = top_p {
+        let total = weights.iter().sum::<f64>(); let mut acc = 0.0; let mut n = 0;
+        for w in &weights { acc += w; n += 1; if acc/total >= p as f64 { break; } }
+        weights.truncate(n);
+    }
+    let total = weights.iter().sum::<f64>(); let mut pick = rng.gen_range(0.0..total);
+    for (i,w) in weights.iter().enumerate() { if pick < *w { return Ok(ranked[i].0); } pick -= w; }
+    Ok(ranked[weights.len()-1].0)
+}
