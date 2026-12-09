@@ -92,6 +92,7 @@ pub struct ArtifactLock {
 struct LockedFile { bytes:u64, sha256:String }
 
 fn hash_file(path:&Path)->Result<LockedFile>{
+    ensure!(fs::metadata(path)?.is_file(),"Artifact lock requires a regular file");
     let mut file=File::open(path)?;
     let mut digest=Sha256::new();let mut bytes=0u64;let mut buf=[0u8;64*1024];
     loop{
@@ -139,13 +140,14 @@ impl ArtifactLock {
     }
     pub fn write_new(&self,path:&Path)->Result<()>{
         let data=serde_json::to_vec_pretty(self)?;
+        ensure!(data.len()<=1024*1024,"Artifact lock exceeds byte limit");
         let mut file=File::options().create_new(true).write(true).open(path)?;
         file.write_all(&data)?;file.sync_all()?;Ok(())
     }
     pub fn verify(&self,recipe_path:&Path,root:&Path)->Result<()>{
         ensure!(self.version==1&&!self.files.is_empty()&&self.files.len()<=1024,"Unsupported artifact lock");
-        ensure!(hash_file(recipe_path)?.sha256==self.recipe_sha256,"Recipe digest mismatch");
         let recipe=crate::recipe::read_recipe(recipe_path)?;
+        ensure!(hash_file(recipe_path)?.sha256==self.recipe_sha256,"Recipe digest mismatch");
         let mut required=std::collections::BTreeSet::new();
         required.extend(recipe.models.values().map(|m|m.path.clone()));
         if let Some(repository)=&recipe.repository{required.extend(repository.files.iter().cloned());}

@@ -23,3 +23,20 @@ try:
     assert subprocess.run([cli,"verify",*base_args,"--lock",str(lock)],capture_output=True).returncode!=0
 finally:
     recipe.write_bytes(original)
+
+# A changed graph or sidecar must fail verification, not merely recipe edits.
+graph=root/"batch.onnx"
+original=graph.read_bytes()
+try:
+    graph.write_bytes(original+b"\x00")
+    assert subprocess.run([cli,"verify",*base_args,"--lock",str(lock)],capture_output=True).returncode!=0
+finally:
+    graph.write_bytes(original)
+sidecar=root/"extra-sidecar.bin";sidecar.write_bytes(b"test")
+extra_lock=root/"extra-lock.json"
+subprocess.check_call([cli,"lock",*base_args,"--output",str(extra_lock),"--file",sidecar.name])
+sidecar.write_bytes(b"changed")
+assert subprocess.run([cli,"verify",*base_args,"--lock",str(extra_lock)],capture_output=True).returncode!=0
+if sys.platform!="win32":
+    link=root/"linked.bin";link.symlink_to(sidecar)
+    assert subprocess.run([cli,"lock",*base_args,"--output",str(root/"link-lock.json"),"--file",link.name],capture_output=True).returncode!=0

@@ -48,6 +48,12 @@ fn analyze(steps:&[Step],defined:&mut HashSet<String>,count:&mut usize)->Result<
                 // of iteration 2 must still exist at the end of iteration 1.
                 let mut second=body.clone(); let mut ignored=0;
                 if *iterations>1 {if let Some(i)=index{second.insert(i.clone());}analyze(steps,&mut second,&mut ignored)?;}
+                if *iterations>1 {
+                    // The loop may stop after the first or a later iteration.
+                    // Analyze the second exit as well, including its condition.
+                    if let Some(c)=until {ensure!(second.contains(&c.source),"Undefined loop condition {}",c.source);}
+                    body=body.intersection(&second).cloned().collect();
+                }
                 *defined=body;
             }
             Step::If{condition,then,otherwise}=>{

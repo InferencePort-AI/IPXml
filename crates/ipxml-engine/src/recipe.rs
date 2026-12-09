@@ -801,8 +801,7 @@ fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers:
                 e.timings.push(json!({"model":model,"ms":started.elapsed().as_secs_f64()*1000.0,"io_binding":true}));
             }
             Step::Generate { model,token_input,initial_token,logits,cache,inputs,attention,position,max_new_tokens,eos,output,temperature,top_k,top_p,emit,include_initial } => {
-                let mut token=get(state,initial_token)?.cpu_tensor()?.try_extract_tensor::<i64>()?.1.to_vec();
-                ensure!(token.len()==1,"Initial decoder token must contain one int64 value");
+                let mut token=vec![int_scalar(get(state,initial_token)?)?];
                 let mut cache_values=cache.iter().map(|(name,c)|{
                     match get(state,&c.initial)? { Slot::Tensor(v)|Slot::DeviceTensor(v)=>Ok((name.clone(),v.clone())),_=>bail!("Cache must be a tensor") }
                 }).collect::<Result<BTreeMap<_,_>>>()?;
@@ -812,6 +811,9 @@ fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers:
                     Ok(data.to_vec())
                 }).transpose()?;
                 let mut pos=position.as_ref().map(|p|int_scalar(get(state,&p.start)?)).transpose()?;
+                ensure!(temperature.is_finite() && *temperature>=0.0,"Invalid temperature");
+                if let Some(p)=top_p {ensure!(p.is_finite()&&*p>0.0&&*p<=1.0,"Invalid top_p");}
+                if let Some(k)=top_k {ensure!(*k>0,"Invalid top_k");}
                 let mut generated=Vec::new();
                 if *include_initial {
                     generated.push(token[0]);
@@ -1382,6 +1384,9 @@ fn gather_slot(slot:&Slot,idx:&[i64],axis:usize)->Result<Slot>{
     macro_rules! typed{($ty:ty)=>{
         if let Ok((_,data))=t.try_extract_tensor::<$ty>(){
             let arr=ArrayD::from_shape_vec(IxDyn(&original),data.to_vec())?;
+            if indices.is_empty(){
+                return Ok(Slot::native(Tensor::from_array((shape.clone(),Vec::<$ty>::new()))?.into_dyn()));
+            }
             let selected=arr.select(Axis(axis),&indices);
             return Ok(Slot::native(Tensor::from_array(selected)?.into_dyn()));
         }
