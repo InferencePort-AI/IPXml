@@ -47,7 +47,8 @@ fn graph(s:&mut State,sessions:&BTreeMap<String,Session>,model:&str,inputs:&BTre
     let session=sessions.get(model).context("Unknown model")?;
     for i in session.inputs(){
         let (dtype,shape)=tensor_signature(i.dtype())?;
-        expect(s,&inputs[i.name()],&Kind::Tensor{dtype,shape:Some(shape),device:true})?;
+        let source=inputs.get(i.name()).context("Missing graph input binding")?;
+        expect(s,source,&Kind::Tensor{dtype,shape:Some(shape),device:true})?;
     }
     for o in session.outputs(){
         if let Some((slot,device))=outputs.get(o.name()){
