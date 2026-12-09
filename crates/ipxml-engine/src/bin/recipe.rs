@@ -7,6 +7,11 @@ use ipxml_engine::recipe::{read_recipe, RecipeRunner};
 struct Args { #[command(subcommand)] command: Command }
 #[derive(Subcommand)]
 enum Command {
+    /// Generate editable YAML from a trusted local ONNX graph.
+    Scaffold { #[arg(long)] artifact_root:PathBuf, #[arg(long)] model:String, #[arg(long,default_value="model")] name:String,
+        #[arg(long,default_value="raw",value_parser=["raw","embedding"])] profile:String,
+        #[arg(long)] tokenizer:Option<String>, #[arg(long,default_value_t=256)] max_length:usize,
+        #[arg(long)] output:PathBuf },
     Benchmark { #[arg(long)] recipe: PathBuf, #[arg(long)] artifact_root: PathBuf, #[arg(long)] input: PathBuf, #[arg(long,default_value_t=1)] threads: usize, #[arg(long,default_value_t=3)] warmup: usize, #[arg(long,default_value_t=30)] iterations: usize },
     Stage { #[arg(long)] recipe: PathBuf, #[arg(long)] artifact_root: PathBuf, #[arg(long, default_value_t=20*1024*1024*1024u64)] max_bytes: u64 },
     Check { #[arg(long)] recipe: PathBuf, #[arg(long)] artifact_root: PathBuf, #[arg(long,default_value_t=1)] threads: usize },
@@ -14,6 +19,14 @@ enum Command {
 }
 fn main() -> Result<()> {
     match Args::parse().command {
+        Command::Scaffold{artifact_root,model,name,profile,tokenizer,max_length,output}=>{
+            use std::io::Write;
+            let recipe=ipxml_engine::scaffold::scaffold(&artifact_root,&model,&name,&profile,tokenizer.as_deref(),max_length)?;
+            let yaml=serde_yaml::to_string(&recipe)?;
+            let mut f=File::options().create_new(true).write(true).open(&output)?;
+            f.write_all(yaml.as_bytes())?;
+            println!("Created {}",output.display());
+        }
         Command::Benchmark { recipe, artifact_root, input, threads, warmup, iterations } => {
             ensure!(warmup<=100 && (1..=1000).contains(&iterations),"Invalid benchmark counts");
             let mut raw = String::new(); File::open(input)?.take(8*1024*1024+1).read_to_string(&mut raw)?;

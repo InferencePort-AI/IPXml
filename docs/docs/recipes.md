@@ -158,3 +158,14 @@ Advanced bound_infer invokes the graph through ONNX Runtime I/O binding. Each na
 For a CPU recipe explicitly declaring advanced: true and continuous_batchable: true, a single generate operation with request-provided initial tokens and cache tensors can use --continuous-batch-size 4 with one worker. All graph inputs/outputs must have dynamic batch axis zero. The scheduler admits new requests between token steps, groups identical tensor signatures, combines cache rows, executes one graph per compatible group, scatters present cache rows and removes completed/cancelled requests. Each sequence has independent RNG, EOS, state and deadline. --continuous-state-bytes bounds aggregate retained state (default 256 MiB); the existing body queue also has a byte cap.
 
 This preview uses bounded CPU gather/scatter rather than paged GPU KV caches; incompatible shapes are scheduled in separate groups. The API returns final tokens through /v1/predict, not SSE in continuous mode. Prefill, variable-length padding, per-sequence sampling overrides, GPU scheduling and real LLM throughput comparisons remain future work. An error or deadline in a shared graph invocation can fail that group. Do not enable this mode without model-specific parity and load tests.
+
+## Generate a recipe from a graph
+
+For a trusted staged artifact, scaffold inspects the actual graph signature, including tensor types and dynamic dimensions, and writes an editable YAML file without overwriting existing files.
+
+```sh
+ipxml-recipe scaffold --artifact-root ./snapshot --model onnx/model.onnx --output recipe.yaml
+ipxml-recipe check --recipe recipe.yaml --artifact-root ./snapshot
+```
+
+The raw profile uses input_0, input_1, etc. as request keys and preserves ONNX output names. For compatible text encoders, specify --profile embedding --tokenizer tokenizer.json --max-length 256. This explicitly selects attention-mask mean pooling and L2 normalization; it is not appropriate for every embedding model. Unknown graph signatures fail rather than guessing preprocessing. Review generated recipes and use parity tests before deployment.

@@ -120,3 +120,6 @@ jobs:
 
       - name: Cached decoder, independent graphs and real dynamic batching
         run: python3 scripts/smoke-advanced.py "$RUNNER_TEMP/recipes"
+
+      - name: Generate and execute a typed recipe from ONNX metadata
+        run: python3 scripts/smoke-scaffold.py "$RUNNER_TEMP/recipes"
