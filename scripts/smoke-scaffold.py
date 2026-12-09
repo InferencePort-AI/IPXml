@@ -12,3 +12,14 @@ assert out["outputs"]["y"]["data"]==[2.0,3.0],out
 bad=root/"invalid-type.yaml"
 bad.write_text(recipe.read_text().replace("type: float32","type: int64",1))
 assert subprocess.run([cli,"check","--recipe",str(bad),"--artifact-root",str(root)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode!=0
+
+lock=root/"artifact-lock.json"
+base_args=["--recipe",str(recipe),"--artifact-root",str(root)]
+subprocess.check_call([cli,"lock",*base_args,"--output",str(lock)])
+subprocess.check_call([cli,"verify",*base_args,"--lock",str(lock)])
+original=recipe.read_bytes()
+try:
+    recipe.write_bytes(original+b"\n# changed\n")
+    assert subprocess.run([cli,"verify",*base_args,"--lock",str(lock)],capture_output=True).returncode!=0
+finally:
+    recipe.write_bytes(original)

@@ -183,3 +183,15 @@ Scaffolded recipes enable strict_types: true by default. Existing recipes can op
 ## Dynamic tensor programs
 
 Advanced recipes support int_binary (checked exact int64 broadcasting), compare (int64 0/1 tensor), range (scalar int64 start/stop, signed step, exclusive stop), gather (runtime int64 indices, axis, negative indices), reshape_from and fill_from (shape provided by an int64 vector), and bounded rank-two float32 matmul. Repeat may declare index to expose its zero-based int64 iteration counter. ddim_from consumes float32 alpha and previous_alpha slots, enabling a schedule tensor to be indexed inside a loop without generating repeated YAML operations. These CPU operations have element/work ceilings; they are not arbitrary GPU kernels.
+
+## Verified deployment snapshots
+
+Create a content lock for a trusted staged recipe:
+
+```sh
+ipxml-recipe lock --recipe recipe.yaml --artifact-root ./snapshot --output artifact-lock.json
+ipxml-recipe verify --recipe recipe.yaml --artifact-root ./snapshot --lock artifact-lock.json
+ipxml-serve --recipe recipe.yaml --artifact-root ./snapshot --artifact-lock artifact-lock.json
+```
+
+The lock includes the recipe digest, graph files, declared repository files and referenced tokenizer/processor configs. For local graphs with external data, explicitly include each sidecar using repeated --file arguments. Locks are not signed; distribute the trusted lock or its fingerprint through the deployment control plane. The server verifies before loading and reports the fingerprint via authenticated metadata. Artifacts must stay immutable between verification and execution. A lock is not an ONNX validator or sandbox and does not discover arbitrary external references; native model execution still requires tenant isolation.

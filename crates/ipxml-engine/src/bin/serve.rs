@@ -23,6 +23,9 @@ struct Args {
     /// Versioned typed inference recipe.
     #[arg(long, conflicts_with_all = ["bundle", "manifest"])]
     recipe: Option<PathBuf>,
+    /// Verify the recipe and declared artifacts against a trusted content lock.
+    #[arg(long, requires="recipe")]
+    artifact_lock: Option<PathBuf>,
     /// Root of a staged repository, if separate from the manifest.
     #[arg(long, conflicts_with = "bundle")]
     artifact_root: Option<PathBuf>,
@@ -63,6 +66,7 @@ struct Deployment {
     batch: Mutex<Option<tokio::sync::mpsc::Sender<BatchJob>>>,
     batch_bytes: Arc<Semaphore>,
     continuous: bool,
+    artifact_fingerprint: Option<String>,
 }
 
 fn error(status: StatusCode, code: &str, message: &str) -> Response {
@@ -96,6 +100,7 @@ async fn metadata(State(state): State<Arc<Deployment>>, headers: HeaderMap) -> R
     };
     metadata["api_version"] = json!("1");
     metadata["continuous_batching"] = json!(state.continuous);
+    metadata["artifact_fingerprint"] = json!(state.artifact_fingerprint);
     metadata["models"] = state.signatures.clone();
     metadata["workers"] = json!(state.workers);
     metadata["available_workers"] = json!(state.permits.available_permits());
@@ -372,6 +377,13 @@ async fn main() -> Result<()> {
         bail!("IPXML_API_KEY must contain at least 32 printable non-space ASCII characters");
     }
     let started = Instant::now();
+    let artifact_fingerprint=if let Some(path)=&args.artifact_lock{
+        let recipe=args.recipe.as_ref().context("Artifact lock requires recipe")?;
+        let root=args.artifact_root.as_deref().unwrap_or_else(||recipe.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(std::path::Path::new(".")));
+        let lock=ipxml_engine::artifacts::ArtifactLock::read(path)?;
+        lock.verify(recipe,root)?;
+        Some(lock.fingerprint()?)
+    }else{None};
     let (definition, signatures, pool) = if let Some(recipe_path) = &args.recipe {
         let recipe = read_recipe(recipe_path)?;
         let root = args.artifact_root.as_deref().unwrap_or_else(|| recipe_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new(".")));
@@ -413,6 +425,7 @@ async fn main() -> Result<()> {
         batch:Mutex::new(None),
         batch_bytes:Arc::new(Semaphore::new(64*1024*1024)),
         continuous:decoder.is_some(),
+        artifact_fingerprint,
     });
     if let Some(decoder)=decoder{
         let (tx,rx)=tokio::sync::mpsc::channel(args.continuous_batch_size*2);
