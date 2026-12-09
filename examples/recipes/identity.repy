@@ -1,0 +1,9 @@
+options(advanced=True, reclaim_unused=True)
+model = onnx("batch.onnx")
+
+@inference
+def predict(x: Tensor[float32, 1, 2]) {
+    hidden = model(x=x).y
+    result = hidden |> scale(?, factor=2.0) |> relu
+    return {"result": result}
+}

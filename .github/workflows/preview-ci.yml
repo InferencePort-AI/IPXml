@@ -123,3 +123,20 @@ jobs:
 
       - name: Generate and execute a typed recipe from ONNX metadata
         run: python3 scripts/smoke-scaffold.py "$RUNNER_TEMP/recipes"
+
+      - name: Checkout compiler SDK (pinned preview)
+        uses: actions/checkout@v4
+        with:
+          repository: sharktide/restructuredpython
+          ref: 02737097dad1ad09a7d8c13dfa4b7967cbbe5500
+          path: .repy-sdk
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install plugin and test lowering
+        run: |
+          python -m pip install -e .repy-sdk -e plugins/repy
+          python -m unittest discover -s plugins/repy/tests -v
+      - name: Run compiled REPY recipe in native engine
+        run: python scripts/smoke-repy.py "$RUNNER_TEMP/recipes"
