@@ -74,6 +74,9 @@ OPTIONS = frozenset(("advanced", "strict_types", "reclaim_unused", "batchable",
                     "continuous_batchable", "fuse_elementwise", "limits"))
 # Native escape hatch deliberately limited to existing single-output instructions.
 NATIVE = frozenset(("generate", "concat", "transform", *ADVANCED, *OPS)) - {"range_tensor"}
+RESERVED = frozenset((*OPS, *TRANSFORMS, "onnx", "tokenizer_file", "options", "repository",
+                      "infer", "bound_infer", "parallel", "concat", "native", "sequence_meta",
+                      "emit", "drop", "range", "inference"))
 
 
 @dataclass(frozen=True)
@@ -220,7 +223,8 @@ class Lowerer:
             if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name):
                 name = self.identifier(node.targets[0])
                 call = node.value
-                self.need(name not in self.models and name not in self.tokenizers, node, "Duplicate declaration")
+                self.need(name not in self.models and name not in self.tokenizers and name not in RESERVED,
+                          node, "Duplicate or reserved declaration")
                 self.need(len(call.args) == 1, call, "Declaration requires one artifact path")
                 path = self.path(call.args[0])
                 if call.func.id == "onnx":
@@ -237,6 +241,7 @@ class Lowerer:
         self.function(fn)
         self.need(bool(self.steps), fn, "Inference must emit at least one operation")
         self.need(bool(self.recipe["inputs"]), fn, "Declare at least one input")
+        self.need(len(self.recipe["outputs"]) <= 256, fn, "Output count exceeds runtime limit")
         self.need(not self.recipe.get("reclaim_unused") or not any(s["op"] in ("if", "repeat") for s in self.steps), fn, "Automatic reclamation currently requires a straight-line recipe")
         self.need(not (self.depth or len(self.recipe["inputs"]) > 64), fn, "Input limit exceeded")
         return self.recipe
@@ -252,7 +257,7 @@ class Lowerer:
         for arg in args.args:
             name = arg.arg
             self.need(name.isascii() and not name.startswith("_ipx_") and len(name) <= 64
-                      and name not in self.models and name not in self.tokenizers, arg, "Invalid input name")
+                      and name not in self.models and name not in self.tokenizers and name not in RESERVED, arg, "Invalid input name")
             self.recipe["inputs"][name] = self.annotation(arg.annotation)
             self.values[name] = Slot(name)
         self.need(bool(fn.body) and isinstance(fn.body[-1], ast.Return), fn, "Inference must end with return")
@@ -356,7 +361,7 @@ class Lowerer:
             self.need(set(kw) == {"outputs"}, call, "Specify outputs")
             spec = self.literal(kw["outputs"])
             if name == "infer":
-                self.need(isinstance(spec, list) and all(isinstance(x, str) for x in spec), call, "Outputs must be a string list")
+                self.need(isinstance(spec, list) and all(isinstance(x, str) and x for x in spec), call, "Outputs must be a nonempty-name string list")
                 return self.graph_call(call.args[0], spec)
             self.need(isinstance(spec, dict) and all(isinstance(v, dict) and set(v) <= {"device", "device_id"} for v in spec.values()),
                       call, "Bound outputs must map names to device options")
@@ -430,7 +435,7 @@ class Lowerer:
     def assign(self, node):
         self.need(len(node.targets) == 1, node, "Chained assignment is unsupported")
         name = self.identifier(node.targets[0])
-        self.need(name not in self.models and name not in self.tokenizers, node, "Cannot rebind model/tokenizer")
+        self.need(name not in self.models and name not in self.tokenizers and name not in RESERVED, node, "Cannot rebind a declaration or intrinsic")
         value = self.expr(node.value)
         old = self.values.get(name)
         if isinstance(value, Record):
@@ -455,7 +460,7 @@ class Lowerer:
                 count = self.literal(node.iter.args[0])
                 self.need(type(count) is int and 1 <= count <= 4096, node, "Invalid loop bound")
                 index = self.identifier(node.target)
-                self.need(index not in self.values and index not in self.models and index not in self.tokenizers,
+                self.need(index not in self.values and index not in self.models and index not in self.tokenizers and index not in RESERVED,
                           node, "Loop index must be fresh")
                 self.values[index] = Slot(index)
                 parent = self.steps
@@ -507,7 +512,10 @@ class Lowerer:
 
 def _emit(unit, context):
     recipe = Lowerer(unit, context).module()
-    return json.dumps(recipe, indent=2, ensure_ascii=True, allow_nan=False) + "\n"
+    artifact = json.dumps(recipe, indent=2, ensure_ascii=True, allow_nan=False) + "\n"
+    if len(artifact.encode("utf-8")) > 1024 * 1024:
+        raise unit.error(unit.tree, "Compiled recipe exceeds IPXml 1 MiB limit")
+    return artifact
 
 
 class IPXmlPlugin:

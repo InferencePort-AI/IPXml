@@ -74,3 +74,15 @@ class CompilerTests(unittest.TestCase):
         self.assertEqual(r["repository"]["id"], "sentence-transformers/all-MiniLM-L6-v2")
         self.assertEqual([x["op"] for x in r["pipeline"] if x["op"] != "copy"],
                          ["tokenize", "infer", "masked_mean", "transform"])
+
+    def test_reserved_declaration_names(self):
+        with self.assertRaises(PluginError):
+            compile_recipe(HEADER.replace("model = onnx", "scale = onnx") + "    return x\n")
+        with self.assertRaises(PluginError):
+            compile_recipe(HEADER + "    scale = model(x=x).y\n    return scale\n")
+
+    def test_oversized_recipe(self):
+        from unittest.mock import patch
+        with patch("ipxml_repy.compiler.json.dumps", return_value="x" * (1024 * 1024)):
+            with self.assertRaises(PluginError):
+                compile_recipe(HEADER + "    return model(x=x).y\n")

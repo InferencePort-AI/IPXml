@@ -40,3 +40,5 @@ The SDK does not import or run customer source. Installed plugins themselves are
 ### Low-level execution
 
 Use `parallel(left=a(x=x).y, right=b(x=x).y)` to explicitly schedule distinct graph sessions together. The result exposes `left` and `right`. Use `concat([a, b], axis=0)`, named tensor operations, `emit(value, name="progress")`, and `drop(variable)` for explicit state management. CPU arithmetic is float32; use `int_binary` for exact integer arithmetic. The advanced option is required for those operations. A bounded loop may rebind named tensor slots but may not rebind records. Automatic state reclamation currently requires straight-line pipelines. See the parallel example for a complete native graph program.
+
+Compiler output is limited to the native recipe reader's 1 MiB budget. Built-in intrinsic names are reserved to prevent ambiguous bindings.

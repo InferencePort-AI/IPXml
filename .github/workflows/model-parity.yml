@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: sharktide/restructuredpython
-          ref: 02737097dad1ad09a7d8c13dfa4b7967cbbe5500
+          ref: ae8fe287259e0842c168d136781ef4e43e731497
           path: .repy-sdk
           persist-credentials: false
       - name: Compile real model recipe using REPY
