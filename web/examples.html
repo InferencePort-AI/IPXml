@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="description" content="Working examples from the IPXml repository, with explicit inputs, graph bindings and outputs."><meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"><title>Inference recipes — IPXml</title><link rel="stylesheet" href="styles.css?v=4"><link rel="icon" href="icon.svg" type="image/svg+xml"><script defer src="site.js?v=1"></script></head>
+<body class="examples-page"><a class="skip" href="#main">Skip to content</a><header class="site-header"><nav class="wrap nav" aria-label="Main navigation"><a class="brand" href="index.html">IP<span>Xml</span><span class="sr-only"> home</span></a><div class="links"><a href="index.html">Home</a><a href="examples.html" aria-current="page">Examples</a><a href="runtime.html">Runtime</a><a href="https://ipxml.readthedocs.io/en/latest/">Documentation</a></div><div class="nav-end"><a href="https://github.com/InferencePort-AI/IPXml">GitHub</a><a class="button primary nav-cta" href="index.html#install">Get started <span aria-hidden="true">↗</span></a></div></nav></header><main id="main" class="wrap"><section class="page-title"><h1>Examples</h1><p class="lead">Complete examples from the IPXml repository. Each recipe declares its graph bindings, preprocessing and output operations.</p><p><a href="https://github.com/InferencePort-AI/IPXml/tree/main/examples/recipes">Browse source examples ↗</a></p></section><div class="reference-layout"><aside class="reference-index" aria-label="On this page"><h2>Recipes</h2><a href="#embeddings">Embeddings</a><a href="#parallel">Parallel graphs</a><a href="#generation">Cached generation</a><a href="#tensors">Tensor operations</a><div class="index-extra"><h2>Reference</h2><a href="https://ipxml.readthedocs.io/en/latest/recipes/">Recipe specification</a><a href="https://ipxml.readthedocs.io/en/latest/deployment/">Deployment guide</a><a href="runtime.html">Runtime overview →</a></div></aside><article class="reference-article"><section class="section" id="embeddings"><div class="section-head"><h2>Sentence embeddings</h2><p>The pinned MiniLM recipe has been compared against a Python ONNX Runtime reference. Both authoring formats implement tokenization, model inference, masked mean pooling and normalization.</p></div><div class="compare" data-format-group><div class="format-tabs" role="group" aria-label="Recipe format"><button type="button" data-format="repy" aria-pressed="true">REPY</button><button type="button" data-format="yaml" aria-pressed="false">YAML</button></div><figure class="code" data-format-panel="repy"><figcaption>minilm.repy</figcaption><pre><code><span class="tok-keyword">repository</span>(
+    id=<span class="tok-string">"sentence-transformers/all-MiniLM-L6-v2"</span>,
+    revision=<span class="tok-string">"fa97f6e7cb1a59073dff9e6b13e2715cf7475ac9"</span>,
+    files=[<span class="tok-string">"onnx/model.onnx"</span>, <span class="tok-string">"tokenizer.json"</span>]
+)
+options(<span class="tok-keyword">reclaim_unused</span>=<span class="tok-keyword">True</span>)
+encoder = onnx(<span class="tok-string">"onnx/model.onnx"</span>)
+tok = tokenizer_file(<span class="tok-string">"tokenizer.json"</span>)
+
+<span class="tok-keyword">@inference</span>
+<span class="tok-keyword">def</span> predict(text: str) {
+    tokens = tok.encode(text, max_length=<span class="tok-number">256</span>)
+    hidden = encoder(input_ids=tokens.ids,
+                     attention_mask=tokens.mask,
+                     token_type_ids=tokens.types).last_hidden_state
+    embedding = hidden |<span class="tok-keyword">&gt;</span> masked_mean(?, tokens.mask) |<span class="tok-keyword">&gt;</span> l2_normalize(?, axis=-<span class="tok-number">1</span>)
+    <span class="tok-keyword">return</span> {<span class="tok-string">"embedding"</span>: embedding}
+}</code></pre></figure><figure class="code" data-format-panel="yaml"><figcaption>minilm.yaml</figcaption><pre><code><span class="tok-keyword">name</span>: MiniLM sentence embeddings
+<span class="tok-keyword">recipe_version</span>: <span class="tok-number">1</span>
+<span class="tok-keyword">reclaim_unused</span>: <span class="tok-keyword">true</span>
+<span class="tok-keyword">repository</span>:
+  id: sentence-transformers/all-MiniLM-L6-v2
+  revision: fa97f6e7cb1a59073dff9e6b13e2715cf7475ac9
+  files: [onnx/model.onnx, tokenizer.json]
+<span class="tok-keyword">models</span>:
+  encoder: {path: onnx/model.onnx}
+<span class="tok-keyword">inputs</span>:
+  text: {<span class="tok-keyword">type</span>: string}
+<span class="tok-keyword">pipeline</span>:
+  - <span class="tok-keyword">op</span>: tokenize
+    <span class="tok-keyword">source</span>: text
+    tokenizer: tokenizer.json
+    <span class="tok-keyword">output</span>: input_ids
+    mask: attention_mask
+    token_type_ids: token_type_ids
+    max_length: <span class="tok-number">256</span>
+  - <span class="tok-keyword">op</span>: infer
+    model: encoder
+    <span class="tok-keyword">inputs</span>: {input_ids: input_ids, attention_mask: attention_mask, token_type_ids: token_type_ids}
+    <span class="tok-keyword">outputs</span>: {last_hidden_state: hidden}
+  - <span class="tok-keyword">op</span>: masked_mean
+    <span class="tok-keyword">source</span>: hidden
+    mask: attention_mask
+    <span class="tok-keyword">output</span>: pooled
+  - <span class="tok-keyword">op</span>: transform
+    <span class="tok-keyword">source</span>: pooled
+    <span class="tok-keyword">output</span>: normalized
+    operations: [{<span class="tok-keyword">op</span>: l2_normalize, axis: -<span class="tok-number">1</span>}]
+<span class="tok-keyword">outputs</span>: {embedding: normalized}</code></pre></figure></div><div class="actions source-links"><a class="button secondary" href="https://github.com/InferencePort-AI/IPXml/blob/main/examples/recipes/minilm.yaml">YAML source ↗</a><a class="button secondary" href="https://github.com/InferencePort-AI/IPXml/blob/main/examples/recipes/minilm.repy">REPY source ↗</a></div><figure class="code"><figcaption>Run the YAML example</figcaption><pre><code>target/release/ipxml-recipe stage --recipe examples/recipes/minilm.yaml --artifact-root ./snapshot
+<span class="tok-comment"># Save {"text":"Example sentence"} as input.json</span>
+target/release/ipxml-recipe predict --recipe examples/recipes/minilm.yaml --artifact-root ./snapshot --input input.json</code></pre></figure></section><section class="section" id="parallel"><div><h2>Parallel graphs</h2><p>Independent model calls can run in parallel when explicitly requested. This deterministic synthetic fixture combines two graph outputs and applies scalar transformations. It is an execution test, not a performance benchmark.</p><a href="https://github.com/InferencePort-AI/IPXml/blob/main/examples/recipes/parallel.yaml">Full example ↗</a></div><figure class="code"><figcaption>parallel.yaml</figcaption><pre><code><span class="tok-keyword">name</span>: Parallel graphs with planned state
+<span class="tok-keyword">recipe_version</span>: <span class="tok-number">1</span>
+<span class="tok-keyword">advanced</span>: <span class="tok-keyword">true</span>
+<span class="tok-keyword">reclaim_unused</span>: <span class="tok-keyword">true</span>
+fuse_elementwise: <span class="tok-keyword">true</span>
+<span class="tok-keyword">models</span>:
+  a: {path: batch.onnx}
+  b: {path: batch.onnx}
+<span class="tok-keyword">inputs</span>:
+  x: {<span class="tok-keyword">type</span>: float32, <span class="tok-keyword">shape</span>: [<span class="tok-number">1</span>,<span class="tok-number">2</span>]}
+<span class="tok-keyword">pipeline</span>:
+  - <span class="tok-keyword">op</span>: parallel
+    graphs:
+      - model: a
+        <span class="tok-keyword">inputs</span>: {x: x}
+        <span class="tok-keyword">outputs</span>: {y: a}
+      - model: b
+        <span class="tok-keyword">inputs</span>: {x: x}
+        <span class="tok-keyword">outputs</span>: {y: b}
+  - <span class="tok-keyword">op</span>: binary
+    operator: add
+    left: a
+    right: b
+    <span class="tok-keyword">output</span>: combined
+  - <span class="tok-keyword">op</span>: transform
+    <span class="tok-keyword">source</span>: combined
+    <span class="tok-keyword">output</span>: result
+    operations: [{<span class="tok-keyword">op</span>: scale, factor: <span class="tok-number">2.0</span>}, {<span class="tok-keyword">op</span>: add, value: <span class="tok-number">1.0</span>}, {<span class="tok-keyword">op</span>: relu}]
+<span class="tok-keyword">outputs</span>: {result: result}</code></pre></figure></section><section class="section" id="generation"><div><h2>Cached generation</h2><p>Explicitly bind past and present cache tensors, choose stopping conditions, and bound generation. This synthetic decoder demonstrates the instruction rather than a complete production language model.</p><a href="https://ipxml.readthedocs.io/en/latest/recipes/">Generation and tensor reference ↗</a></div><figure class="code"><figcaption>generate-cached.yaml</figcaption><pre><code><span class="tok-keyword">name</span>: Cached decoder
+<span class="tok-keyword">recipe_version</span>: <span class="tok-number">1</span>
+<span class="tok-keyword">models</span>:
+  decoder: {path: decoder.onnx}
+<span class="tok-keyword">inputs</span>:
+  initial: {<span class="tok-keyword">type</span>: int64, <span class="tok-keyword">shape</span>: [<span class="tok-number">1</span>,<span class="tok-number">1</span>]}
+<span class="tok-keyword">pipeline</span>:
+  - <span class="tok-keyword">op</span>: constant
+    <span class="tok-keyword">output</span>: past
+    <span class="tok-keyword">dtype</span>: int64
+    <span class="tok-keyword">shape</span>: [<span class="tok-number">1</span>,<span class="tok-number">1</span>]
+    value: [<span class="tok-number">0</span>]
+  - <span class="tok-keyword">op</span>: generate
+    model: decoder
+    token_input: token
+    initial_token: initial
+    logits: logits
+    cache:
+      past: {initial: past, present: present}
+    max_new_tokens: <span class="tok-number">8</span>
+    eos: [<span class="tok-number">2</span>]
+    <span class="tok-keyword">output</span>: tokens
+<span class="tok-keyword">outputs</span>: {tokens: tokens}</code></pre></figure></section><section class="section" id="tensors"><div><h2>Dynamic tensor operations</h2><p>Advanced recipes support named integer arithmetic, loop counters, gathering and dynamically provided shapes. Model-specific adapters can use these primitives without Python runtime code.</p><a href="https://github.com/InferencePort-AI/IPXml/blob/main/examples/recipes/dynamic.yaml">Dynamic tensor fixture ↗</a></div><figure class="code"><figcaption>dynamic.yaml</figcaption><pre><code><span class="tok-keyword">name</span>: Dynamic typed tensor operations
+<span class="tok-keyword">recipe_version</span>: <span class="tok-number">1</span>
+<span class="tok-keyword">advanced</span>: <span class="tok-keyword">true</span>
+strict_types: <span class="tok-keyword">true</span>
+<span class="tok-keyword">models</span>:
+  graph: {path: batch.onnx}
+<span class="tok-keyword">inputs</span>:
+  start: {<span class="tok-keyword">type</span>: int64}
+<span class="tok-keyword">pipeline</span>:
+  - {<span class="tok-keyword">op</span>: constant, <span class="tok-keyword">output</span>: stop, <span class="tok-keyword">dtype</span>: int64, value: <span class="tok-number">4</span>}
+  - {<span class="tok-keyword">op</span>: range, start: start, stop: stop, step: <span class="tok-number">1</span>, <span class="tok-keyword">output</span>: ids}
+  - {<span class="tok-keyword">op</span>: constant, <span class="tok-keyword">output</span>: one, <span class="tok-keyword">dtype</span>: int64, value: <span class="tok-number">1</span>}
+  - {<span class="tok-keyword">op</span>: constant, <span class="tok-keyword">output</span>: accumulated, <span class="tok-keyword">dtype</span>: int64, value: <span class="tok-number">0</span>}
+  - <span class="tok-keyword">op</span>: repeat
+    count: <span class="tok-number">3</span>
+    index: i
+    steps:
+      - {<span class="tok-keyword">op</span>: int_binary, left: i, right: one, operator: add, <span class="tok-keyword">output</span>: j}
+      - {<span class="tok-keyword">op</span>: int_binary, left: accumulated, right: j, operator: add, <span class="tok-keyword">output</span>: accumulated}
+  - {<span class="tok-keyword">op</span>: gather, <span class="tok-keyword">source</span>: ids, indices: one, axis: <span class="tok-number">0</span>, <span class="tok-keyword">output</span>: selected}
+  - {<span class="tok-keyword">op</span>: constant, <span class="tok-keyword">output</span>: dims, <span class="tok-keyword">dtype</span>: int64, value: [<span class="tok-number">1</span>, <span class="tok-number">2</span>]}
+  - {<span class="tok-keyword">op</span>: fill_from, <span class="tok-keyword">shape</span>: dims, <span class="tok-keyword">dtype</span>: float32, value: <span class="tok-number">3</span>, <span class="tok-keyword">output</span>: x}
+  - {<span class="tok-keyword">op</span>: infer, model: graph, <span class="tok-keyword">inputs</span>: {x: x}, <span class="tok-keyword">outputs</span>: {y: y}}
+  - {<span class="tok-keyword">op</span>: reshape_from, <span class="tok-keyword">source</span>: y, <span class="tok-keyword">shape</span>: dims, <span class="tok-keyword">output</span>: result}
+<span class="tok-keyword">outputs</span>: {accumulated: accumulated, selected: selected, result: result}</code></pre></figure></section></article></div></main><footer class="site-footer"><div class="wrap footer"><div class="footer-brand"><a class="brand" href="index.html">IP<span>Xml</span><span class="sr-only"> home</span></a><p>Declarative inference, native execution.</p><span class="release-status">Developer preview</span></div><div class="footer-group"><h2>Explore</h2><a href="examples.html">Examples</a><a href="runtime.html">Runtime</a><a href="https://ipxml.readthedocs.io/en/latest/">Documentation</a></div><div class="footer-group"><h2>Resources</h2><a href="https://ipxml.readthedocs.io/en/latest/recipes/">Recipe reference</a><a href="https://ipxml.readthedocs.io/en/latest/deployment/">Deployment</a><a href="https://ipxml.readthedocs.io/en/latest/roadmap/">Limitations</a></div><div class="footer-group"><h2>Project</h2><a href="https://github.com/InferencePort-AI/IPXml">GitHub</a><a href="https://github.com/InferencePort-AI/IPXml/releases">Releases</a><a href="https://github.com/InferencePort-AI/IPXml/issues">Issues</a></div></div></footer></body></html>
