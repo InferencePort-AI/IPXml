@@ -105,3 +105,5 @@ See the repository's examples/partitioned fixture for the complete manifest and 
 New tensor operations include sigmoid, relu, tanh, exp, log, abs, sqrt, pow, l2_normalize, slice, gather and channel_normalize. For channel normalization specify the axis explicitly (1 for NCHW, 3 for NHWC) together with mean, std and optional scale. Use this instead of guessing the channel axis.
 
 The typed recipe format supports native tokenization, typed integer/half tensors, bounded generation, named multi-input tensor operations and explicit backend configuration. The application manifest format has a more limited operation set. A repository with a custom Python-only model or unsupported operator cannot be made compatible merely by naming it in YAML.
+
+The example Kubernetes NetworkPolicy permits ingress from pods labeled `app: ipxml-gateway` in the namespace `ipxml-gateway`. Replace both selectors with the actual gateway namespace and pod labels before applying the example. Other ingress is denied by default.

@@ -70,6 +70,7 @@ spec:
     matchLabels: {app: ipxml-example}
   policyTypes: [Ingress, Egress]
   egress: []
+  # Replace both selectors with your gateway's actual namespace and pod labels.
   ingress:
     - from:
         - namespaceSelector:
