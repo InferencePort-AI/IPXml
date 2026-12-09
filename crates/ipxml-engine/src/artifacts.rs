@@ -75,3 +75,104 @@ mod tests {
         for s in ["../x","a?x","a#x","a%2fx","/a","a:b","a\\b"] { assert!(!valid_file(s)); }
     }
 }
+
+
+/// Content lock for a prepared, trusted, immutable deployment snapshot.
+/// The lock itself must be delivered through a trusted control-plane channel.
+/// This does not sandbox native model execution.
+#[derive(serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactLock {
+    version:u32,
+    recipe_sha256:String,
+    files:std::collections::BTreeMap<String,LockedFile>,
+}
+#[derive(serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LockedFile { bytes:u64, sha256:String }
+
+fn hash_file(path:&Path)->Result<LockedFile>{
+    ensure!(fs::metadata(path)?.is_file(),"Artifact lock requires a regular file");
+    let mut file=File::open(path)?;
+    let mut digest=Sha256::new();let mut bytes=0u64;let mut buf=[0u8;64*1024];
+    loop{
+        let n=file.read(&mut buf)?;if n==0{break;}
+        bytes=bytes.checked_add(n as u64).context("Artifact length overflow")?;
+        digest.update(&buf[..n]);
+    }
+    Ok(LockedFile{bytes,sha256:format!("{:x}",digest.finalize())})
+}
+
+// Reject symlinks in every component, including intermediate directories.
+// The root is required to be immutable during the verification/load handoff.
+fn locked_path(root:&Path,relative:&str)->Result<std::path::PathBuf>{
+    ipxml_schema::validate_relative_path(relative).map_err(anyhow::Error::msg)?;
+    let mut path=root.to_path_buf();
+    for part in Path::new(relative).components(){
+        path.push(part);
+        ensure!(!fs::symlink_metadata(&path)?.file_type().is_symlink(),"Artifact symlink is not allowed");
+    }
+    ensure!(path.is_file()&&path.canonicalize()?.starts_with(root),"Artifact must be a regular file inside the root");
+    Ok(path)
+}
+impl ArtifactLock {
+    pub fn create(recipe_path:&Path,root:&Path,files:&[String])->Result<Self>{
+        let recipe=crate::recipe::read_recipe(recipe_path)?;
+        let root=root.canonicalize()?;
+        let declared=recipe.repository.as_ref().map(|r|r.files.clone()).unwrap_or_default();
+        let mut names=std::collections::BTreeSet::new();
+        names.extend(declared);names.extend(files.iter().cloned());
+        names.extend(recipe.models.values().map(|m|m.path.clone()));
+        // Explicit local sidecars and processor/tokenizer files may be supplied
+        // as additional lock inputs. Every referenced file should be included.
+        collect_recipe_files(&recipe.pipeline,&mut names);
+        ensure!(!names.is_empty()&&names.len()<=1024,"Invalid artifact lock file count");
+        let mut entries=std::collections::BTreeMap::new();
+        for name in names{entries.insert(name.clone(),hash_file(&locked_path(&root,&name)?)?);}
+        let lock=Self{version:1,recipe_sha256:hash_file(recipe_path)?.sha256,files:entries};
+        lock.verify(recipe_path,&root)?;
+        Ok(lock)
+    }
+    pub fn read(path:&Path)->Result<Self>{
+        let mut raw=String::new();File::open(path)?.take(1024*1024+1).read_to_string(&mut raw)?;
+        ensure!(raw.len()<=1024*1024,"Artifact lock exceeds byte limit");
+        Ok(serde_json::from_str(&raw)?)
+    }
+    pub fn write_new(&self,path:&Path)->Result<()>{
+        let data=serde_json::to_vec_pretty(self)?;
+        ensure!(data.len()<=1024*1024,"Artifact lock exceeds byte limit");
+        let mut file=File::options().create_new(true).write(true).open(path)?;
+        file.write_all(&data)?;file.sync_all()?;Ok(())
+    }
+    pub fn verify(&self,recipe_path:&Path,root:&Path)->Result<()>{
+        ensure!(self.version==1&&!self.files.is_empty()&&self.files.len()<=1024,"Unsupported artifact lock");
+        let recipe=crate::recipe::read_recipe(recipe_path)?;
+        ensure!(hash_file(recipe_path)?.sha256==self.recipe_sha256,"Recipe digest mismatch");
+        let mut required=std::collections::BTreeSet::new();
+        required.extend(recipe.models.values().map(|m|m.path.clone()));
+        if let Some(repository)=&recipe.repository{required.extend(repository.files.iter().cloned());}
+        collect_recipe_files(&recipe.pipeline,&mut required);
+        ensure!(required.iter().all(|p|self.files.contains_key(p)),"Lock does not include all declared artifacts");
+        let root=root.canonicalize()?;
+        for (name,expected) in &self.files{
+            let actual=hash_file(&locked_path(&root,name)?)?;
+            ensure!(actual.bytes==expected.bytes&&actual.sha256==expected.sha256,"Artifact content mismatch: {name}");
+        }
+        Ok(())
+    }
+    pub fn fingerprint(&self)->Result<String>{
+        Ok(format!("{:x}",Sha256::digest(serde_json::to_vec(self)?)))
+    }
+}
+fn collect_recipe_files(steps:&[crate::recipe::Step],out:&mut std::collections::BTreeSet<String>){
+    use crate::recipe::Step;
+    for step in steps{
+        match step{
+            Step::Tokenize{tokenizer,..}|Step::Decode{tokenizer,..}=>{out.insert(tokenizer.clone());}
+            Step::ImageProcessor{config,..}=>{out.insert(config.clone());}
+            Step::Repeat{steps,..}=>collect_recipe_files(steps,out),
+            Step::If{then,otherwise,..}=>{collect_recipe_files(then,out);collect_recipe_files(otherwise,out);}
+            _=>{}
+        }
+    }
+}

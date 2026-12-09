@@ -1,0 +1,44 @@
+name: Prompt prefill and cached text
+recipe_version: 1
+advanced: true
+models:
+  prefill: {path: decoder.onnx}
+  decoder: {path: decoder.onnx}
+inputs:
+  prompt: {type: string}
+pipeline:
+  - op: tokenize
+    source: prompt
+    tokenizer: tokenizer.json
+    output: ids
+    mask: mask
+    max_length: 8
+    special_tokens: false
+  - op: constant
+    output: past
+    dtype: int64
+    shape: [1,1]
+    value: [0]
+  - op: infer
+    model: prefill
+    inputs: {token: ids, past: past}
+    outputs: {logits: logits, present: prefill_cache}
+  - op: sample
+    source: logits
+    output: first
+  - op: generate
+    model: decoder
+    token_input: token
+    initial_token: first
+    logits: logits
+    cache:
+      past: {initial: prefill_cache, present: present}
+    max_new_tokens: 4
+    eos: [2]
+    include_initial: true
+    output: tokens
+  - op: decode
+    source: tokens
+    tokenizer: tokenizer.json
+    output: text
+outputs: {tokens: tokens, text: text}

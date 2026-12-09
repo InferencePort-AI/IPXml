@@ -1,0 +1,25 @@
+name: Dynamic typed tensor operations
+recipe_version: 1
+advanced: true
+strict_types: true
+models:
+  graph: {path: batch.onnx}
+inputs:
+  start: {type: int64}
+pipeline:
+  - {op: constant, output: stop, dtype: int64, value: 4}
+  - {op: range, start: start, stop: stop, step: 1, output: ids}
+  - {op: constant, output: one, dtype: int64, value: 1}
+  - {op: constant, output: accumulated, dtype: int64, value: 0}
+  - op: repeat
+    count: 3
+    index: i
+    steps:
+      - {op: int_binary, left: i, right: one, operator: add, output: j}
+      - {op: int_binary, left: accumulated, right: j, operator: add, output: accumulated}
+  - {op: gather, source: ids, indices: one, axis: 0, output: selected}
+  - {op: constant, output: dims, dtype: int64, value: [1, 2]}
+  - {op: fill_from, shape: dims, dtype: float32, value: 3, output: x}
+  - {op: infer, model: graph, inputs: {x: x}, outputs: {y: y}}
+  - {op: reshape_from, source: y, shape: dims, output: result}
+outputs: {accumulated: accumulated, selected: selected, result: result}

@@ -21,3 +21,7 @@ pub mod batch;
 mod processors;
 
 mod hf_processor;
+
+pub mod scaffold;
+
+mod types;

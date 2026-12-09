@@ -158,3 +158,40 @@ Advanced bound_infer invokes the graph through ONNX Runtime I/O binding. Each na
 For a CPU recipe explicitly declaring advanced: true and continuous_batchable: true, a single generate operation with request-provided initial tokens and cache tensors can use --continuous-batch-size 4 with one worker. All graph inputs/outputs must have dynamic batch axis zero. The scheduler admits new requests between token steps, groups identical tensor signatures, combines cache rows, executes one graph per compatible group, scatters present cache rows and removes completed/cancelled requests. Each sequence has independent RNG, EOS, state and deadline. --continuous-state-bytes bounds aggregate retained state (default 256 MiB); the existing body queue also has a byte cap.
 
 This preview uses bounded CPU gather/scatter rather than paged GPU KV caches; incompatible shapes are scheduled in separate groups. The API returns final tokens through /v1/predict, not SSE in continuous mode. Prefill, variable-length padding, per-sequence sampling overrides, GPU scheduling and real LLM throughput comparisons remain future work. An error or deadline in a shared graph invocation can fail that group. Do not enable this mode without model-specific parity and load tests.
+
+## Generate a recipe from a graph
+
+For a trusted staged artifact, scaffold inspects the actual graph signature, including tensor types and dynamic dimensions, and writes an editable YAML file without overwriting existing files.
+
+```sh
+ipxml-recipe scaffold --artifact-root ./snapshot --model onnx/model.onnx --output recipe.yaml
+ipxml-recipe check --recipe recipe.yaml --artifact-root ./snapshot
+```
+
+The raw profile uses input_0, input_1, etc. as request keys and preserves ONNX output names. For compatible text encoders, specify --profile embedding --tokenizer tokenizer.json --max-length 256. This explicitly selects attention-mask mean pooling and L2 normalization; it is not appropriate for every embedding model. Unknown graph signatures fail rather than guessing preprocessing. Review generated recipes and use parity tests before deployment.
+
+## Prompt-to-text and native outputs
+
+For a prefill/decoder pair, tokenize the prompt, invoke the prefill graph with its full sequence, bind present-cache outputs, and sample the first token from prefill logits. sequence_meta derives the next attention mask and position from one unpadded prompt. Set generate.include_initial: true so the prefill token is included in the total token budget and an initial EOS immediately stops generation. The decoder consumes that token and hands off native cache values on every iteration. Decode the resulting token tensor with the configured tokenizer. Float16 and bfloat16 logits are supported in single-sequence generation and sampling.
+
+classify returns ranked JSON objects with ID, optional label and score; softmax is opt-in. image_encode returns PNG base64 and dimensions from an explicit NCHW or NHWC RGB/grayscale tensor with a declared numeric range. audio_encode returns mono PCM16 WAV base64 from a waveform. No output filesystem paths are accepted. Media output is bounded and returned directly in the JSON outputs object.
+
+## Static typing
+
+Scaffolded recipes enable strict_types: true by default. Existing recipes can opt in. At startup the compiler checks statically known graph input dtypes, compatible fixed dimensions, host/device placement, numeric operation inputs, decoder cache dtypes and exportable outputs. Unknown dimensions and control-flow merges are conservatively treated as unknown; runtime validation still applies. This is not proof of numerical correctness or resource safety.
+
+## Dynamic tensor programs
+
+Advanced recipes support int_binary (checked exact int64 broadcasting), compare (int64 0/1 tensor), range (scalar int64 start/stop, signed step, exclusive stop), gather (runtime int64 indices, axis, negative indices), reshape_from and fill_from (shape provided by an int64 vector), and bounded rank-two float32 matmul. Repeat may declare index to expose its zero-based int64 iteration counter. ddim_from consumes float32 alpha and previous_alpha slots, enabling a schedule tensor to be indexed inside a loop without generating repeated YAML operations. These CPU operations have element/work ceilings; they are not arbitrary GPU kernels.
+
+## Verified deployment snapshots
+
+Create a content lock for a trusted staged recipe:
+
+```sh
+ipxml-recipe lock --recipe recipe.yaml --artifact-root ./snapshot --output artifact-lock.json
+ipxml-recipe verify --recipe recipe.yaml --artifact-root ./snapshot --lock artifact-lock.json
+ipxml-serve --recipe recipe.yaml --artifact-root ./snapshot --artifact-lock artifact-lock.json
+```
+
+The lock includes the recipe digest, graph files, declared repository files and referenced tokenizer/processor configs. For local graphs with external data, explicitly include each sidecar using repeated --file arguments. Locks are not signed; distribute the trusted lock or its fingerprint through the deployment control plane. The server verifies before loading and reports the fingerprint via authenticated metadata. Artifacts must stay immutable between verification and execution. A lock is not an ONNX validator or sandbox and does not discover arbitrary external references; native model execution still requires tenant isolation.
