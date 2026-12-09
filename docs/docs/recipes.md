@@ -195,3 +195,7 @@ ipxml-serve --recipe recipe.yaml --artifact-root ./snapshot --artifact-lock arti
 ```
 
 The lock includes the recipe digest, graph files, declared repository files and referenced tokenizer/processor configs. For local graphs with external data, explicitly include each sidecar using repeated --file arguments. Locks are not signed; distribute the trusted lock or its fingerprint through the deployment control plane. The server verifies before loading and reports the fingerprint via authenticated metadata. Artifacts must stay immutable between verification and execution. A lock is not an ONNX validator or sandbox and does not discover arbitrary external references; native model execution still requires tenant isolation.
+
+## REPY authoring frontend
+
+See [REPY inference plugin](./repy.md) for the optional syntax-based compiler frontend. YAML remains the runtime interchange format.
