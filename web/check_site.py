@@ -54,4 +54,10 @@ for name in ("index.html", "examples.html", "runtime.html"):
         for fixture in ("minilm.yaml", "minilm.repy", "parallel.yaml", "generate-cached.yaml", "dynamic.yaml"):
             actual = (root.parent/"examples"/"recipes"/fixture).read_text(encoding="utf-8").strip()
             assert actual in page.codes, fixture
+# The site's only script is a local progressive enhancement.
+for name in ("index.html", "examples.html", "runtime.html"):
+    html = (root / name).read_text(encoding="utf-8")
+    assert "site.js?v=1" in html and "styles.css?v=4" in html, name
+    assert "script-src 'self'" in html, name
+    assert html.count('aria-current="page"') == 1, name
 print("Website links and embedded recipe examples passed")
