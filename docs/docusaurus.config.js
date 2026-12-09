@@ -9,13 +9,13 @@ const isRTD = process.env.READTHEDOCS === 'True';
 /** @type {import('@docusaurus/types').Config} */
 const config = {
   title: 'IPXml',
-  tagline: 'Package ONNX models as applications',
+  tagline: 'Declarative ONNX inference',
   url: isRTD ? "https://ipxml.readthedocs.io" : 'https://localhost:3000',
   baseUrl: isRTD ? `/${process.env.READTHEDOCS_LANGUAGE}/${process.env.READTHEDOCS_VERSION}/` : '/',
   onBrokenLinks: 'throw',
   favicon: 'img/favicon.ico',
   trailingSlash: true,
-  organizationName: 'sharktide',
+  organizationName: 'InferencePort-AI',
   projectName: 'IPXml',
 
   presets: [
@@ -26,7 +26,7 @@ const config = {
         docs: {
           routeBasePath: '/',
           sidebarPath: require.resolve('./sidebars.js'),
-          editUrl: "https://github.com/sharktide/IPXml/edit/main/docs/"
+          editUrl: "https://github.com/InferencePort-AI/IPXml/edit/main/docs/"
         },
         theme: {
           customCss: require.resolve('./src/css/custom.css')
@@ -43,7 +43,7 @@ const config = {
         items: [
           { type: 'docSidebar', sidebarId: 'main', position: 'left', label: 'Docs' },
           {
-            href: 'https://github.com/sharktide/IPXml',
+            href: 'https://github.com/InferencePort-AI/IPXml',
             label: 'GitHub',
             position: 'right'
           }
