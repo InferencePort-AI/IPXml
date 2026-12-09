@@ -9,7 +9,7 @@ import onnxruntime as ort
 from tokenizers import Tokenizer
 
 root=Path(sys.argv[1])
-recipe=Path("examples/recipes/minilm.yaml").resolve()
+recipe=Path(sys.argv[2] if len(sys.argv)>2 else "examples/recipes/minilm.yaml").resolve()
 cli=Path("target/release/ipxml-recipe").resolve()
 tokenizer=Tokenizer.from_file(str(root/"tokenizer.json"))
 tokenizer.enable_truncation(max_length=256)

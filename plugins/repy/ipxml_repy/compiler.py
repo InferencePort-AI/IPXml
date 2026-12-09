@@ -10,7 +10,7 @@ import json
 import math
 import re
 from dataclasses import dataclass
-from restructuredpython.plugins import API_VERSION, Registry, Target, parse_ast
+from restructuredpython.plugins import Registry, Target
 
 DTYPES = frozenset(("float32", "float64", "float16", "bfloat16", "int64",
                     "int32", "int8", "uint8", "bool", "string", "bytes", "messages"))
@@ -54,8 +54,19 @@ OPS = {
     "format_chat": (("source",), ("format",), ("generation_prompt",)),
     "nms": (("boxes", "scores"), ("iou_threshold", "score_threshold", "max_output"), ()),
 }
-TRANSFORMS = {"l2_normalize": (("axis",), ()), "scale": (("factor",), ()),
-              "softmax": ((), ("axis",)), "relu": ((), ()), "abs": ((), ())}
+TRANSFORMS = {
+    "l2_normalize": ((), ("axis", "epsilon")), "scale": (("factor",), ()),
+    "softmax": ((), ("axis",)), "relu": ((), ()), "abs": ((), ()),
+    "sigmoid": ((), ()), "tanh": ((), ()), "exp": ((), ()), "log": ((), ()),
+    "sqrt": ((), ()), "pow": (("exponent",), ()), "clip": (("min", "max"), ()),
+    "transpose": (("axes",), ()), "squeeze": ((), ("axes",)),
+    "unsqueeze": (("axes",), ()), "arg_max": ((), ("axis",)),
+    "top_k": (("k",), ("axis", "largest")),
+    "mean": ((), ("axis", "keepdims")), "std": ((), ("axis", "keepdims")),
+    "sum": ((), ("axis", "keepdims")),
+    "normalize": ((), ("scale", "mean", "std")),
+    "channel_normalize": (("axis", "mean", "std"), ("scale",)),
+}
 EXECUTION = frozenset(("provider", "device_id", "cpu_fallback", "intra_threads",
     "inter_threads", "parallel", "memory_pattern", "deterministic", "intra_spinning",
     "inter_spinning", "optimization", "dimensions"))
@@ -167,6 +178,7 @@ class Lowerer:
             return {"type": self.context.types[node.id]}
         if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == "Tensor":
             parts = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+            self.need(bool(parts), node, "Tensor requires a dtype")
             dtype = parts[0].id if isinstance(parts[0], ast.Name) else self.literal(parts[0])
             self.need(isinstance(dtype, str) and dtype in DTYPES - {"string", "bytes", "messages"},
                       node, "Unknown tensor dtype")
@@ -220,10 +232,12 @@ class Lowerer:
                     self.tokenizers[name] = path
                     continue
             self.fail(node, "Unsupported module statement; only model/tokenizer/repository/options declarations")
-        self.need(fn is not None and self.models, self.unit.tree, "Declare at least one ONNX graph and an inference function")
+        self.need(fn is not None and 1 <= len(self.models) <= 32, self.unit.tree, "Declare 1–32 ONNX graphs and an inference function")
         self.recipe["models"] = self.models
         self.function(fn)
         self.need(bool(self.steps), fn, "Inference must emit at least one operation")
+        self.need(bool(self.recipe["inputs"]), fn, "Declare at least one input")
+        self.need(not self.recipe.get("reclaim_unused") or not any(s["op"] in ("if", "repeat") for s in self.steps), fn, "Automatic reclamation currently requires a straight-line recipe")
         self.need(not (self.depth or len(self.recipe["inputs"]) > 64), fn, "Input limit exceeded")
         return self.recipe
 
@@ -347,6 +361,36 @@ class Lowerer:
             self.need(isinstance(spec, dict) and all(isinstance(v, dict) and set(v) <= {"device", "device_id"} for v in spec.values()),
                       call, "Bound outputs must map names to device options")
             return self.graph_call(call.args[0], list(spec), spec)
+        if name == "parallel":
+            self.advanced(call)
+            self.need(not call.args, call, "Use named parallel outputs")
+            jobs, fields, seen = [], {}, set()
+            kw = self.keywords(call)
+            self.need(2 <= len(kw) <= 8, call, "Parallel requires 2–8 independent graphs")
+            for key, expr in kw.items():
+                self.need(isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Call)
+                          and isinstance(expr.value.func, ast.Name)
+                          and expr.value.func.id in self.models and not expr.value.args,
+                          expr, "Expected graph(...).output")
+                model = expr.value.func.id
+                self.need(model not in seen, expr, "Parallel graphs must be distinct sessions")
+                seen.add(model)
+                inputs = {k: self.slot(v).name for k, v in self.keywords(expr.value).items()}
+                self.need(bool(inputs), expr, "Graph needs inputs")
+                dest = self.fresh(expr)
+                jobs.append({"model": model, "inputs": inputs, "outputs": {expr.attr: dest.name}})
+                fields[key] = dest
+            self.emit(call, "parallel", graphs=jobs)
+            return Record(fields)
+        if name == "concat":
+            self.advanced(call)
+            self.need(len(call.args) == 1 and isinstance(call.args[0], (ast.List, ast.Tuple)), call, "Pass a list of tensors")
+            sources = [self.slot(x).name for x in call.args[0].elts]
+            self.need(bool(sources), call, "Concat requires tensors")
+            opts = self.fields(call, ("axis",), ())
+            out = self.fresh(call)
+            self.emit(call, "concat", sources=sources, output=out.name, **opts)
+            return out
         if name == "native":
             self.advanced(call)
             self.need(len(call.args) == 1, call, "native expects one operation name")
@@ -441,6 +485,20 @@ class Lowerer:
                 self.values = {k: v for k, v in a.items() if k in b and v == b[k]}
                 self.emit(node, "if", condition={"source": condition.name, "equals": equals},
                           then=then, otherwise=otherwise)
+            elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name):
+                call = node.value
+                self.advanced(call)
+                self.need(len(call.args) == 1, call, "Expected one value")
+                if call.func.id == "emit":
+                    opts = self.fields(call, ("name",), ())
+                    self.emit(call, "emit", source=self.slot(call.args[0]).name, **opts)
+                elif call.func.id == "drop":
+                    self.need(not call.keywords, call, "Unexpected drop arguments")
+                    name = self.identifier(call.args[0])
+                    self.need(name in self.values and isinstance(self.values[name], Slot), call, "Drop requires a named tensor")
+                    self.emit(call, "drop", source=self.values.pop(name).name)
+                else:
+                    self.fail(call, "Unsupported statement operation")
             elif isinstance(node, ast.Pass):
                 continue
             else:
@@ -453,7 +511,7 @@ def _emit(unit, context):
 
 
 class IPXmlPlugin:
-    api_version = API_VERSION
+    api_version = 1
 
     def register(self, registry):
         registry.register_target(Target("ipxml", ".recipe.yaml", _emit))

@@ -1,6 +1,8 @@
 name: Real-model parity
 on:
   workflow_dispatch:
+  pull_request:
+    paths: ['plugins/repy/**', 'examples/recipes/minilm.repy', '.github/workflows/model-parity.yml', 'scripts/parity-minilm.py']
   push:
     branches: ['product/ipxml-developer-preview']
     paths: ['.github/workflows/model-parity.yml']
@@ -24,3 +26,16 @@ jobs:
         run: target/release/ipxml-recipe stage --recipe examples/recipes/minilm.yaml --artifact-root "$RUNNER_TEMP/minilm" --max-bytes 200000000
       - name: Compare with Python reference
         run: python scripts/parity-minilm.py "$RUNNER_TEMP/minilm"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: sharktide/restructuredpython
+          ref: 02737097dad1ad09a7d8c13dfa4b7967cbbe5500
+          path: .repy-sdk
+          persist-credentials: false
+      - name: Compile real model recipe using REPY
+        run: |
+          python -m pip install -e .repy-sdk -e plugins/repy
+          repy examples/recipes/minilm.repy --plugin ipxml --target ipxml -o "$RUNNER_TEMP/minilm.recipe.yaml"
+      - name: Compare compiled REPY recipe with Python reference
+        run: python scripts/parity-minilm.py "$RUNNER_TEMP/minilm" "$RUNNER_TEMP/minilm.recipe.yaml"

@@ -5,6 +5,7 @@ const sidebars = {
     'getting-started',
     'deployment',
     'recipes',
+    'repy',
     'beginner-guide',
     'schema',
     'preprocess-postprocess',

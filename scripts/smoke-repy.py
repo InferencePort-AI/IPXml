@@ -19,3 +19,10 @@ assert out["outputs"]["result"]["data"] == [4.0, 0.0], out
 subprocess.check_call(["repy", "examples/recipes/minilm.repy", "--plugin", "ipxml",
                        "--target", "ipxml", "--check"])
 print("REPY entry point -> recipe -> Rust inference passed")
+
+parallel = root / "repy-parallel.recipe.yaml"
+subprocess.check_call(["repy", "examples/recipes/parallel.repy", "--plugin", "ipxml",
+                       "--target", "ipxml", "-o", str(parallel)])
+out = json.loads(subprocess.check_output(["target/debug/ipxml-recipe", "predict",
+    "--recipe", str(parallel), "--artifact-root", str(root), "--input", str(raw)]))
+assert out["outputs"]["result"]["data"] == [8.0, 0.0], out

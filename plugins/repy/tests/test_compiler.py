@@ -54,3 +54,23 @@ class CompilerTests(unittest.TestCase):
     def test_traversal(self):
         with self.assertRaises(PluginError):
             compile_recipe(HEADER.replace("batch.onnx", "../secret.onnx") + '    return x\n')
+
+    def test_parallel_and_explicit_lifetime(self):
+        source = 'options(advanced=True)\na = onnx("batch.onnx")\nb = onnx("batch.onnx")\n@inference\ndef predict(x: Tensor[float32, 1, 2]):\n'
+        source += '    r = parallel(left=a(x=x).y, right=b(x=x).y)\n'
+        source += '    y = r.left + r.right\n    emit(y, name="combined")\n    drop(x)\n    return y\n'
+        r = json.loads(compile_recipe(source))
+        self.assertEqual(r["pipeline"][0]["op"], "parallel")
+        self.assertEqual([g["model"] for g in r["pipeline"][0]["graphs"]], ["a", "b"])
+        self.assertEqual(r["pipeline"][-1]["op"], "drop")
+
+    def test_invalid_annotation(self):
+        with self.assertRaises(PluginError):
+            compile_recipe(HEADER.replace("Tensor[float32, 1, 2]", "Tensor[()]") + "    return x\n")
+
+    def test_embedding_example(self):
+        src = Path("examples/recipes/minilm.repy").read_text(encoding="utf-8")
+        r = json.loads(compile_recipe(src))
+        self.assertEqual(r["repository"]["id"], "sentence-transformers/all-MiniLM-L6-v2")
+        self.assertEqual([x["op"] for x in r["pipeline"] if x["op"] != "copy"],
+                         ["tokenize", "infer", "masked_mean", "transform"])

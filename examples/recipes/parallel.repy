@@ -1,0 +1,10 @@
+options(advanced=True, reclaim_unused=True)
+a = onnx("batch.onnx")
+b = onnx("batch.onnx")
+
+@inference
+def predict(x: Tensor[float32, 1, 2]) {
+    branches = parallel(left=a(x=x).y, right=b(x=x).y)
+    combined = branches.left + branches.right
+    return {"result": combined |> scale(?, factor=2.0) |> relu}
+}
