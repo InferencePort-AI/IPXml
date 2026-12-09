@@ -1,39 +1,39 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="description" content="IPXml is a standalone declarative inference language and native runtime for compatible ONNX models."><meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'none'; img-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"><title>Declarative inference — IPXml</title><link rel="stylesheet" href="styles.css"><link rel="icon" href="icon.svg" type="image/svg+xml"></head>
-<body><a class="skip" href="#main">Skip to content</a><header><nav class="wrap nav" aria-label="Main navigation"><a class="brand" href="index.html"><img src="icon.svg" width="29" height="29" alt="">IPXml</a><div class="links"><a href="index.html" aria-current="page">Overview</a><a href="examples.html">Examples</a><a href="runtime.html">Runtime</a><a href="https://ipxml.readthedocs.io/en/latest/">Documentation</a><a href="https://github.com/InferencePort-AI/IPXml">GitHub ↗</a></div></nav></header><main id="main" class="wrap"><section class="hero"><div><p class="status">Developer preview</p><h1>Model inference,<br>described as code.</h1><p class="lead">IPXml turns declarative recipes into native ONNX inference pipelines. Specify preprocessing, model execution and output transformations without a handwritten Python inference script.</p><div class="actions"><a class="button primary" href="https://ipxml.readthedocs.io/en/latest/">Get started ↗</a><a class="button" href="examples.html">Explore recipes</a></div><p class="note">YAML or REPY · Rust runtime · Local or self-hosted</p></div><figure class="code"><figcaption>minilm.repy · embedding example</figcaption><pre><code>repository(
-    id="sentence-transformers/all-MiniLM-L6-v2",
-    revision="fa97f6e7cb1a59073dff9e6b13e2715cf7475ac9",
-    files=["onnx/model.onnx", "tokenizer.json"]
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="description" content="IPXml is a standalone declarative inference language and native runtime for compatible ONNX models."><meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'none'; img-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"><title>Declarative inference — IPXml</title><link rel="stylesheet" href="styles.css?v=2"><link rel="icon" href="icon.svg" type="image/svg+xml"></head>
+<body class="home"><a class="skip" href="#main">Skip to content</a><header><nav class="wrap nav" aria-label="Main navigation"><a class="brand" href="index.html"><img src="icon.svg" width="29" height="29" alt="">IPXml</a><div class="links"><a href="index.html" aria-current="page">Home</a><a href="examples.html">Examples</a><a href="runtime.html">Runtime</a><a href="https://ipxml.readthedocs.io/en/latest/">Docs</a><a href="https://github.com/InferencePort-AI/IPXml">GitHub ↗</a></div></nav></header><main id="main" class="wrap"><section class="hero"><div><p class="status">Language &amp; runtime <span> / </span> Developer preview</p><h1>IPXml</h1><p class="hero-subtitle">A language for model inference.</p><p class="lead">Describe preprocessing, ONNX graph execution and output transformations in a single program. Compile REPY source or write a typed YAML recipe, then execute it with the native Rust runtime.</p><div class="actions"><a class="button primary" href="https://ipxml.readthedocs.io/en/latest/">Get started ↗</a><a class="button" href="examples.html">Explore recipes</a></div></div><figure class="code hero-code"><figcaption><span>minilm.repy</span><span>Sentence embeddings</span></figcaption><pre><code><span class="tok-keyword">repository</span>(
+    id=<span class="tok-string">"sentence-transformers/all-MiniLM-L6-v2"</span>,
+    revision=<span class="tok-string">"fa97f6e7cb1a59073dff9e6b13e2715cf7475ac9"</span>,
+    files=[<span class="tok-string">"onnx/model.onnx"</span>, <span class="tok-string">"tokenizer.json"</span>]
 )
-options(reclaim_unused=True)
-encoder = onnx("onnx/model.onnx")
-tok = tokenizer_file("tokenizer.json")
+options(<span class="tok-keyword">reclaim_unused</span>=<span class="tok-keyword">True</span>)
+encoder = onnx(<span class="tok-string">"onnx/model.onnx"</span>)
+tok = tokenizer_file(<span class="tok-string">"tokenizer.json"</span>)
 
-@inference
-def predict(text: str) {
-    tokens = tok.encode(text, max_length=256)
+<span class="tok-keyword">@inference</span>
+<span class="tok-keyword">def</span> predict(text: str) {
+    tokens = tok.encode(text, max_length=<span class="tok-number">256</span>)
     hidden = encoder(input_ids=tokens.ids,
                      attention_mask=tokens.mask,
                      token_type_ids=tokens.types).last_hidden_state
-    embedding = hidden |&gt; masked_mean(?, tokens.mask) |&gt; l2_normalize(?, axis=-1)
-    return {"embedding": embedding}
-}</code></pre></figure></section>
-<section class="section"><div class="section-head"><h2>From model files to inference</h2><p>Define the adapter once, then run the same recipe from the CLI or a persistent HTTP service.</p></div><div class="flow"><article><span>01</span><h3>Stage</h3><p>Load local ONNX graphs or stage declared files from a pinned public model repository.</p></article><article><span>02</span><h3>Describe</h3><p>Declare typed inputs, tensor operations, named graph bindings and outputs.</p></article><article><span>03</span><h3>Validate</h3><p>Check graph contracts, slot dependencies and optionally lock declared artifacts.</p></article><article><span>04</span><h3>Execute</h3><p>Use native inference sessions, CLI predictions or a self-hosted server.</p></article></div></section>
-<section class="section split"><div><h2>Two authoring formats. One runtime.</h2><p>YAML exposes each instruction explicitly. REPY provides a compact programming syntax and compiles to the same typed recipe. Both use the native execution engine.</p><a href="examples.html">Compare YAML and REPY →</a></div><div class="format-map"><div><span>YAML recipe</span><span>REPY source</span></div><div class="connector">↓</div><div class="map-wide">Typed recipe · validation · execution planning</div><div class="connector">↓</div><div class="map-wide dark">Rust inference engine / ONNX Runtime</div></div></section>
-<section class="section split"><div><h2>Control the execution path</h2><p>Advanced recipes can specify execution providers, device placement, independent graph scheduling, bounded loops, cache bindings, and tensor lifetimes.</p><a href="runtime.html">Runtime architecture and controls →</a></div><figure class="code"><figcaption>Advanced session options</figcaption><pre><code>advanced: true
-reclaim_unused: true
-models:
+    embedding = hidden |<span class="tok-keyword">&gt;</span> masked_mean(?, tokens.mask) |<span class="tok-keyword">&gt;</span> l2_normalize(?, axis=-<span class="tok-number">1</span>)
+    <span class="tok-keyword">return</span> {<span class="tok-string">"embedding"</span>: embedding}
+}</code></pre></figure></section><div class="language-facts"><span>REPY + YAML</span><span>Rust / ONNX Runtime</span><span>Local and self-hosted</span><a href="examples.html">Language examples →</a></div>
+<section class="section"><div class="section-head"><h2>From model files to inference</h2><p>Define the adapter once, then run the same recipe from the CLI or a persistent HTTP service.</p></div><ol class="execution-list"><li><h3>Stage</h3><p>Load local ONNX graphs or stage declared files from a pinned public model repository.</p></li><li><h3>Describe</h3><p>Declare typed inputs, tensor operations, named graph bindings and outputs.</p></li><li><h3>Validate</h3><p>Check graph contracts, slot dependencies and optionally lock declared artifacts.</p></li><li><h3>Execute</h3><p>Run a recipe from the CLI or serve it over HTTP.</p></li></ol></section>
+<section class="section split"><div><h2>Language and recipe format</h2><p>YAML exposes each instruction explicitly. REPY provides a compact programming syntax and compiles to the same typed recipe. Both use the native execution engine.</p><a href="examples.html">Compare YAML and REPY →</a></div><div class="format-map"><div><span>YAML recipe</span><span>REPY source</span></div><div class="connector">↓</div><div class="map-wide">Typed recipe · validation · execution planning</div><div class="connector">↓</div><div class="map-wide dark">Rust inference engine / ONNX Runtime</div></div></section>
+<section class="section split"><div><h2>Execution controls</h2><p>Advanced recipes can specify execution providers, device placement, independent graph scheduling, bounded loops, cache bindings, and tensor lifetimes.</p><a href="runtime.html">Runtime architecture and controls →</a></div><figure class="code"><figcaption>Advanced session options</figcaption><pre><code><span class="tok-keyword">advanced</span>: <span class="tok-keyword">true</span>
+<span class="tok-keyword">reclaim_unused</span>: <span class="tok-keyword">true</span>
+<span class="tok-keyword">models</span>:
   encoder:
     path: encoder.onnx
     execution:
       provider: cpu
-      intra_threads: 4
+      intra_threads: <span class="tok-number">4</span>
       optimization: extended
 limits:
-  steps: 1024
-  timeout_ms: 30000</code></pre></figure></section>
-<section class="section split"><div><h2>Run on your own machine</h2><p>Build the native tools from source. The runtime supports local execution and private HTTP serving. Hardware and model compatibility vary; inspect the reference before deploying.</p><a href="https://ipxml.readthedocs.io/en/latest/deployment/">Deployment reference ↗</a></div><figure class="code"><figcaption>Terminal</figcaption><pre><code>git clone https://github.com/InferencePort-AI/IPXml.git
+  steps: <span class="tok-number">1024</span>
+  timeout_ms: <span class="tok-number">30000</span></code></pre></figure></section>
+<section class="section split"><div><h2>Build and run</h2><p>Build the native tools from source. The runtime supports local execution and private HTTP serving. Hardware and model compatibility vary; inspect the reference before deploying.</p><a href="https://ipxml.readthedocs.io/en/latest/deployment/">Deployment reference ↗</a></div><figure class="code"><figcaption>Terminal</figcaption><pre><code>git clone https://github.com/InferencePort-AI/IPXml.git
 cd IPXml
 cargo build --locked --release -p ipxml-engine --features server --bins
-target/release/ipxml-recipe --help</code></pre></figure></section></main><footer class="wrap footer"><span>IPXml · Developer preview</span><div><a href="https://github.com/InferencePort-AI/IPXml/issues">Issues</a><a href="https://github.com/InferencePort-AI/IPXml/releases">Releases</a><a href="https://ipxml.readthedocs.io/en/latest/">Reference</a></div></footer></body></html>
+target/release/ipxml-recipe --help</code></pre></figure></section></main><footer class="wrap footer"><span>IPXml <span class="footer-separator">/</span> Developer preview</span><div><a href="examples.html">Examples</a><a href="runtime.html">Runtime</a><a href="https://github.com/InferencePort-AI/IPXml/issues">Issues</a><a href="https://github.com/InferencePort-AI/IPXml/releases">Releases</a><a href="https://ipxml.readthedocs.io/en/latest/">Reference</a></div></footer></body></html>
