@@ -14,8 +14,8 @@ struct Config {
 }
 fn config(r:&Recipe)->Result<Config>{
     ensure!(r.advanced && !r.batchable && r.models.len()==1 && r.pipeline.len()==1 && r.outputs.len()==1,"Continuous batching requires advanced mode, one decoder operation and one output");
-    let Step::Generate{model,token_input,initial_token,logits,cache,inputs,attention,position,max_new_tokens,eos,output,temperature,top_k,top_p,emit}=&r.pipeline[0] else{bail!("Continuous recipe must contain only generate")};
-    ensure!(emit.is_none()&&r.outputs.values().all(|v|v==output),"Continuous mode returns final tokens; emit is unsupported");
+    let Step::Generate{model,token_input,initial_token,logits,cache,inputs,attention,position,max_new_tokens,eos,output,temperature,top_k,top_p,emit,include_initial}=&r.pipeline[0] else{bail!("Continuous recipe must contain only generate")};
+    ensure!(!include_initial&&emit.is_none()&&r.outputs.values().all(|v|v==output),"Continuous mode returns final tokens; emit is unsupported");
     let g=r.models.get(model).context("Missing decoder")?;
     ensure!(g.execution.as_ref().and_then(|e|e.provider).is_none_or(|p|matches!(p,Provider::Cpu)),"Continuous batching is CPU-only in this preview");
     let mut sources=vec![initial_token.as_str()];

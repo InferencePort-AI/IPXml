@@ -169,3 +169,9 @@ ipxml-recipe check --recipe recipe.yaml --artifact-root ./snapshot
 ```
 
 The raw profile uses input_0, input_1, etc. as request keys and preserves ONNX output names. For compatible text encoders, specify --profile embedding --tokenizer tokenizer.json --max-length 256. This explicitly selects attention-mask mean pooling and L2 normalization; it is not appropriate for every embedding model. Unknown graph signatures fail rather than guessing preprocessing. Review generated recipes and use parity tests before deployment.
+
+## Prompt-to-text and native outputs
+
+For a prefill/decoder pair, tokenize the prompt, invoke the prefill graph with its full sequence, bind present-cache outputs, and sample the first token from prefill logits. sequence_meta derives the next attention mask and position from one unpadded prompt. Set generate.include_initial: true so the prefill token is included in the total token budget and an initial EOS immediately stops generation. The decoder consumes that token and hands off native cache values on every iteration. Decode the resulting token tensor with the configured tokenizer. Float16 and bfloat16 logits are supported in single-sequence generation and sampling.
+
+classify returns ranked JSON objects with ID, optional label and score; softmax is opt-in. image_encode returns PNG base64 and dimensions from an explicit NCHW or NHWC RGB/grayscale tensor with a declared numeric range. audio_encode returns mono PCM16 WAV base64 from a waveform. No output filesystem paths are accepted. Media output is bounded and returned directly in the JSON outputs object.

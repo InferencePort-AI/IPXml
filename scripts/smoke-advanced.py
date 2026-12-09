@@ -58,3 +58,6 @@ try:
 finally:
     server.terminate();server.wait(timeout=10)
 print("Continuous recurrent decoding, independent cache rows and shrinking active batches passed")
+
+prompt=predict("prompt.yaml",{"prompt":"hello"})
+assert prompt["outputs"]["tokens"]["data"]==[2],prompt

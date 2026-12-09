@@ -87,3 +87,60 @@ mod tests {
         assert_eq!(nms(&b,&s,0.5,0.1,3).unwrap(),vec![0,2]);
     }
 }
+
+// Encode a single RGB/grayscale tensor as a bounded PNG response. No output
+// path is accepted; generated media stays in memory.
+pub fn encode_image(x:&ArrayD<f32>,layout:ImageLayout,color:ImageColor,min:f32,max:f32)->Result<serde_json::Value>{
+    use base64::{Engine as _,engine::general_purpose::STANDARD};
+    ensure!(min.is_finite()&&max.is_finite()&&max>min&&x.ndim()==4&&x.shape()[0]==1,"Invalid image output shape or range");
+    let channels=match color{ImageColor::Rgb=>3,ImageColor::Grayscale=>1};
+    let (h,w,c)=match layout{ImageLayout::Nchw=>(x.shape()[2],x.shape()[3],x.shape()[1]),ImageLayout::Nhwc=>(x.shape()[1],x.shape()[2],x.shape()[3])};
+    ensure!(c==channels&&h>0&&w>0&&h<=4096&&w<=4096,"Invalid image output dimensions");
+    ensure!(h.checked_mul(w).and_then(|n|n.checked_mul(c)).is_some_and(|n|n<=8*1024*1024),"Image output limit");
+    let mut raw=Vec::with_capacity(h*w*c);
+    for y in 0..h{for px in 0..w{for ch in 0..c{
+        let v=match layout{ImageLayout::Nchw=>x[[0,ch,y,px]],ImageLayout::Nhwc=>x[[0,y,px,ch]]};
+        ensure!(v.is_finite(),"Non-finite image output");
+        raw.push((((v as f64-min as f64)/(max as f64-min as f64)).clamp(0.,1.)*255.).round() as u8);
+    }}}
+    let img=match color{
+        ImageColor::Rgb=>image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(w as u32,h as u32,raw).ok_or_else(||anyhow::anyhow!("Invalid RGB buffer"))?),
+        ImageColor::Grayscale=>image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(w as u32,h as u32,raw).ok_or_else(||anyhow::anyhow!("Invalid grayscale buffer"))?),
+    };
+    let mut out=Cursor::new(Vec::new());img.write_to(&mut out,image::ImageOutputFormat::Png)?;
+    ensure!(out.get_ref().len()<=8*1024*1024,"Encoded image limit");
+    Ok(serde_json::json!({"media_type":"image/png","width":w,"height":h,"base64":STANDARD.encode(out.into_inner())}))
+}
+pub fn encode_audio(x:&ArrayD<f32>,rate:u32)->Result<serde_json::Value>{
+    use base64::{Engine as _,engine::general_purpose::STANDARD};
+    ensure!(x.ndim()==1||(x.ndim()==2&&x.shape()[0]==1),"Audio output must be mono");
+    ensure!((8000..=192000).contains(&rate)&&!x.is_empty()&&x.len()<=4_000_000,"Invalid WAV output");
+    let mut out=Cursor::new(Vec::new());
+    {
+        let spec=hound::WavSpec{channels:1,sample_rate:rate,bits_per_sample:16,sample_format:hound::SampleFormat::Int};
+        let mut writer=hound::WavWriter::new(&mut out,spec)?;
+        for &v in x.iter(){ensure!(v.is_finite(),"Non-finite waveform");writer.write_sample((v.clamp(-1.,1.)*32767.).round() as i16)?;}
+        writer.finalize()?;
+    }
+    Ok(serde_json::json!({"media_type":"audio/wav","sample_rate":rate,"base64":STANDARD.encode(out.into_inner())}))
+}
+
+#[cfg(test)]
+mod encode_tests{
+    use super::*;
+    use base64::{Engine as _,engine::general_purpose::STANDARD};
+    #[test]fn roundtrip_png(){
+        let data=ArrayD::from_shape_vec(IxDyn(&[1,3,1,1]),vec![1.,0.,0.]).unwrap();
+        let output=encode_image(&data,ImageLayout::Nchw,ImageColor::Rgb,0.,1.).unwrap();
+        let bytes=STANDARD.decode(output["base64"].as_str().unwrap()).unwrap();
+        let img=image::load_from_memory(&bytes).unwrap().to_rgb8();
+        assert_eq!(img.get_pixel(0,0).0,[255,0,0]);
+    }
+    #[test]fn roundtrip_wav(){
+        let data=ndarray::array![0.,0.5,-0.5].into_dyn();
+        let output=encode_audio(&data,16000).unwrap();
+        let bytes=STANDARD.decode(output["base64"].as_str().unwrap()).unwrap();
+        let x=decode_audio(&bytes,None).unwrap();
+        assert!(data.iter().zip(x.iter()).all(|(a,b)|(a-b).abs()<1e-4));
+    }
+}

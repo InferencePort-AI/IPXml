@@ -75,7 +75,7 @@ fn dependencies(step:&Step)->(Vec<&str>,Vec<&str>) {
         Step::Copy{source,output}|Step::Alias{source,output}|Step::Transform{source,output,..}|
         Step::Cast{source,output,..}|Step::Reshape{source,output,..}|Step::ShapeOf{source,output}|
         Step::Slice{source,output,..}|Step::ImageDecode{source,output,..}|Step::AudioDecode{source,output,..}|
-        Step::Decode{source,output,..}|Step::Sample{source,output,..}|Step::Stft{source,output,..}|Step::Mel{source,output,..}|Step::LogMel{source,output,..}|Step::FormatChat{source,output,..}|Step::ImageProcessor{source,output,..}|Step::PadOrTrim{source,output,..}=>(vec![source],vec![output]),
+        Step::Decode{source,output,..}|Step::Sample{source,output,..}|Step::Stft{source,output,..}|Step::Mel{source,output,..}|Step::LogMel{source,output,..}|Step::FormatChat{source,output,..}|Step::ImageProcessor{source,output,..}|Step::PadOrTrim{source,output,..}|Step::Classify{source,output,..}|Step::ImageEncode{source,output,..}|Step::AudioEncode{source,output,..}=>(vec![source],vec![output]),
         Step::Drop{source}|Step::Emit{source,..}=>(vec![source],vec![]),
         Step::Infer{inputs,outputs,..}=>(inputs.values().map(String::as_str).collect(),outputs.values().map(String::as_str).collect()),
         Step::BoundInfer{inputs,outputs,..}=>(inputs.values().map(String::as_str).collect(),outputs.values().map(|o|o.slot.as_str()).collect()),
@@ -90,6 +90,7 @@ fn dependencies(step:&Step)->(Vec<&str>,Vec<&str>) {
         Step::Parallel{graphs}=>(graphs.iter().flat_map(|g|g.inputs.values().map(String::as_str)).collect(),graphs.iter().flat_map(|g|g.outputs.values().map(String::as_str)).collect()),
         Step::Concat{sources,output,..}=>(sources.iter().map(String::as_str).collect(),vec![output]),
         Step::Binary{left,right,output,..}=>(vec![left,right],vec![output]),
+        Step::SequenceMeta{mask,attention,position}=>(vec![mask],vec![attention,position]),
         Step::MaskedMean{source,mask,output}=>(vec![source,mask],vec![output]),
         Step::Guidance{unconditioned,conditioned,output,..}=>(vec![unconditioned,conditioned],vec![output]),
         Step::Ddim{sample,prediction,output,..}=>(vec![sample,prediction],vec![output]),
