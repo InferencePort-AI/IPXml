@@ -1,0 +1,13 @@
+name: Dynamic batch identity
+recipe_version: 1
+batchable: true
+models:
+  identity: {path: batch.onnx}
+inputs:
+  x: {type: float32, shape: [0,2]}
+pipeline:
+  - op: infer
+    model: identity
+    inputs: {x: x}
+    outputs: {y: y}
+outputs: {result: y}

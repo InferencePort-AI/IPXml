@@ -34,7 +34,8 @@ fn main() -> anyhow::Result<()> {
             eprintln!("ipxml-cc is kept for compatibility. Prefer: ipxml cc --ipxml <file>");
             let ipxml_source = fs::read_to_string(&ipxml)?;
             let app = load_ipxml_from_str(&ipxml_source)?;
-            let base_dir = ipxml.parent().unwrap_or_else(|| std::path::Path::new("."));
+            ipxml_schema::validate_app(&app).map_err(anyhow::Error::msg)?;
+            let base_dir = ipxml.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
             let models = collect_models(&app, base_dir)?;
             let assets = collect_assets(&app, base_dir)?;
             let out_path = out.unwrap_or_else(|| default_out_path(&ipxml, &app));
@@ -56,8 +57,7 @@ fn collect_assets(
         if !seen.insert(path.to_string()) {
             return Ok(());
         }
-        let full_path = base_dir.join(path);
-        let bytes = fs::read(&full_path)?;
+        let bytes = ipxml_bundle::read_project_file(base_dir, path, ipxml_bundle::MAX_ASSET_BYTES)?;
         assets.push(BundleAsset {
             path: path.to_string(),
             bytes,
@@ -97,8 +97,8 @@ fn collect_models(
         }
         let mut out = Vec::new();
         for model in models {
-            let full_path = base_dir.join(&model.path);
-            let bytes = fs::read(&full_path)?;
+            if out.iter().any(|existing: &BundleModel| existing.path == model.path) { continue; }
+            let bytes = ipxml_bundle::read_project_file(base_dir, &model.path, ipxml_bundle::MAX_MODEL_BYTES)?;
             out.push(BundleModel {
                 path: model.path.clone(),
                 bytes,
@@ -113,8 +113,7 @@ fn collect_models(
         ));
     };
 
-    let model_path = base_dir.join(&model.path);
-    let bytes = fs::read(&model_path)?;
+    let bytes = ipxml_bundle::read_project_file(base_dir, &model.path, ipxml_bundle::MAX_MODEL_BYTES)?;
     Ok(vec![BundleModel {
         path: model.path.clone(),
         bytes,

@@ -1,4 +1,6 @@
 mod model;
+mod validate;
+pub use validate::*;
 
 pub use model::*;
 

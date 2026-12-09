@@ -49,9 +49,56 @@ pub fn apply_op(tensor: Tensor, op: &OpSpec) -> Result<Tensor> {
         OpSpec::Normalize { scale, mean, std } => {
             normalize(tensor, *scale, mean.as_ref(), std.as_ref())
         }
+        OpSpec::ChannelNormalize { axis, mean, std, scale } => {
+            let axis = normalize_axis(*axis, tensor.ndim())?;
+            if mean.len() != tensor.shape()[axis] || std.len() != mean.len() ||
+                mean.iter().any(|v| !v.is_finite()) || std.iter().any(|v| !v.is_finite() || *v <= 0.0) ||
+                scale.is_some_and(|v| !v.is_finite()) {
+                return Err(anyhow!("Channel normalization parameters must match axis and have positive standard deviations"));
+            }
+            let mut data = tensor.data;
+            for (i, mut channel) in data.axis_iter_mut(Axis(axis)).enumerate() {
+                channel.mapv_inplace(|v| (v * scale.unwrap_or(1.0) - mean[i]) / std[i]);
+            }
+            Ok(Tensor::new(data))
+        }
         OpSpec::Scale { factor } => Ok(Tensor::new(tensor.data.mapv(|v| v * *factor))),
+        OpSpec::Sigmoid => Ok(Tensor::new(tensor.data.mapv(|v| if v >= 0.0 { 1.0 / (1.0 + (-v).exp()) } else { let e = v.exp(); e / (1.0 + e) }))),
+        OpSpec::Relu => Ok(Tensor::new(tensor.data.mapv(|v| v.max(0.0)))),
+        OpSpec::Tanh => Ok(Tensor::new(tensor.data.mapv(f32::tanh))),
+        OpSpec::Exp => Ok(Tensor::new(tensor.data.mapv(f32::exp))),
+        OpSpec::Log => Ok(Tensor::new(tensor.data.mapv(f32::ln))),
+        OpSpec::Abs => Ok(Tensor::new(tensor.data.mapv(f32::abs))),
+        OpSpec::Sqrt => Ok(Tensor::new(tensor.data.mapv(f32::sqrt))),
+        OpSpec::Pow { exponent } => Ok(Tensor::new(tensor.data.mapv(|v| v.powf(*exponent)))),
+        OpSpec::L2Normalize { axis, epsilon } => {
+            let axis = normalize_axis(axis.unwrap_or(-1), tensor.ndim())?;
+            let eps = epsilon.unwrap_or(1e-12);
+            if !eps.is_finite() || eps <= 0.0 { return Err(anyhow!("L2 epsilon must be positive")); }
+            let mut data = tensor.data;
+            for mut lane in data.lanes_mut(Axis(axis)) {
+                let norm = lane.iter().map(|&v| (v as f64).powi(2)).sum::<f64>().sqrt().max(eps as f64);
+                lane.mapv_inplace(|v| (v as f64 / norm) as f32);
+            }
+            Ok(Tensor::new(data))
+        }
+        OpSpec::Slice { axis, start, end } => {
+            let axis = normalize_axis(*axis, tensor.ndim())?;
+            if start >= end || *end > tensor.shape()[axis] { return Err(anyhow!("Invalid slice range")); }
+            Ok(Tensor::new(tensor.data.slice_axis(Axis(axis), ndarray::Slice::from(*start..*end)).to_owned()))
+        }
+        OpSpec::Gather { axis, indices } => {
+            let axis = normalize_axis(*axis, tensor.ndim())?;
+            if indices.is_empty() || indices.iter().any(|&i| i >= tensor.shape()[axis]) { return Err(anyhow!("Gather index out of bounds")); }
+            let elements = tensor.data.len() / tensor.shape()[axis];
+            if elements.checked_mul(indices.len()).is_none_or(|n| n > 16 * 1024 * 1024) { return Err(anyhow!("Gather exceeds element limit")); }
+            Ok(Tensor::new(tensor.data.select(Axis(axis), indices)))
+        }
         OpSpec::Cast { dtype } => cast(tensor, dtype),
-        OpSpec::Clip { min, max } => Ok(Tensor::new(tensor.data.mapv(|v| v.clamp(*min, *max)))),
+        OpSpec::Clip { min, max } => {
+            if !min.is_finite() || !max.is_finite() || min > max { return Err(anyhow!("Invalid clip bounds")); }
+            Ok(Tensor::new(tensor.data.mapv(|v| v.clamp(*min, *max))))
+        },
         OpSpec::Transpose { axes } => transpose(tensor, axes),
         OpSpec::Reshape { shape } => reshape(tensor, shape),
         OpSpec::Squeeze { axes } => squeeze(tensor, axes.as_deref()),
@@ -93,7 +140,8 @@ fn evaluate_condition(when: Option<&str>, rules: Option<&[RuleSpec]>) -> bool {
 }
 
 fn eval_bool(expr: &str) -> bool {
-    let engine = Engine::new();
+    let mut engine = Engine::new();
+    engine.set_max_operations(10_000);
     engine.eval_expression::<bool>(expr).unwrap_or(false)
 }
 
@@ -116,13 +164,16 @@ pub fn softmax(tensor: &Tensor, axis: Option<isize>) -> Result<Tensor> {
 }
 
 pub fn argmax(tensor: &Tensor, axis: Option<isize>) -> Result<Tensor> {
+    if tensor.data.iter().any(|value| !value.is_finite()) {
+        return Err(anyhow!("Cannot rank non-finite tensor values"));
+    }
     let axis = normalize_axis(axis.unwrap_or(-1), tensor.ndim())?;
     let data = tensor
         .data
         .map_axis(Axis(axis), |lane| {
             lane.iter()
                 .enumerate()
-                .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
+                .max_by(|(_, a), (_, b)| a.total_cmp(b))
                 .map(|(idx, _)| idx as f32)
                 .unwrap_or(0.0)
         })
@@ -136,24 +187,21 @@ pub fn topk_values(
     axis: Option<isize>,
     largest: bool,
 ) -> Result<Tensor> {
+    if tensor.data.iter().any(|value| !value.is_finite()) {
+        return Err(anyhow!("Cannot rank non-finite tensor values"));
+    }
     let axis = normalize_axis(axis.unwrap_or(-1), tensor.ndim())?;
-    let mut output = Vec::new();
-    for lane in tensor.data.lanes(Axis(axis)) {
-        let mut pairs: Vec<(usize, f32)> = lane.iter().cloned().enumerate().collect();
-        if largest {
-            pairs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-        } else {
-            pairs.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
-        }
-        output.extend(pairs.iter().take(k).map(|(_, v)| *v));
+    if k == 0 || k > tensor.shape()[axis] { return Err(anyhow!("TopK must be within axis length")); }
+    let mut shape = tensor.shape().to_vec();
+    shape[axis] = k;
+    let mut output = ArrayD::zeros(IxDyn(&shape));
+    for (lane, mut out_lane) in tensor.data.lanes(Axis(axis)).into_iter().zip(output.lanes_mut(Axis(axis))) {
+        let mut values: Vec<f32> = lane.iter().copied().collect();
+        if largest { values.sort_by(|a, b| b.total_cmp(a)); }
+        else { values.sort_by(|a, b| a.total_cmp(b)); }
+        for (dst, src) in out_lane.iter_mut().zip(values) { *dst = src; }
     }
-
-    let mut shape = tensor.data.shape().to_vec();
-    if axis < shape.len() {
-        shape[axis] = k;
-    }
-    let array = ArrayD::from_shape_vec(IxDyn(&shape), output).context("topk reshape")?;
-    Ok(Tensor::new(array))
+    Ok(Tensor::new(output))
 }
 
 pub fn topk_indices(
@@ -162,32 +210,27 @@ pub fn topk_indices(
     axis: Option<isize>,
     largest: bool,
 ) -> Result<Vec<(usize, f32)>> {
+    if tensor.data.iter().any(|value| !value.is_finite()) {
+        return Err(anyhow!("Cannot rank non-finite tensor values"));
+    }
     let axis = normalize_axis(axis.unwrap_or(-1), tensor.ndim())?;
     let data = &tensor.data;
-    if data.ndim() > 2 {
-        return Err(anyhow!("TopK decoding supports only 1D or 2D tensors."));
-    }
-
-    let mut pairs: Vec<(usize, f32)> = if data.ndim() == 1 {
-        data.iter().cloned().enumerate().collect()
-    } else {
-        let lane = if data.ndim() == 2 {
-            data.index_axis(Axis(0), 0)
-        } else {
-            data.index_axis(Axis(axis), 0)
-        };
-        lane.iter().cloned().enumerate().collect()
-    };
+    let axis_len = data.shape()[axis];
+    if k == 0 || k > axis_len { return Err(anyhow!("TopK must be within axis length")); }
+    if data.len() != axis_len { return Err(anyhow!("Ranked labels require exactly one classification vector; use tensor TopK for batched values")); }
+    let lane = data.lanes(Axis(axis)).into_iter().next().ok_or_else(|| anyhow!("Empty tensor"))?;
+    let mut pairs: Vec<(usize, f32)> = lane.iter().copied().enumerate().collect();
     if largest {
-        pairs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
     } else {
-        pairs.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+        pairs.sort_by(|a, b| a.1.total_cmp(&b.1));
     }
     Ok(pairs.into_iter().take(k).collect())
 }
 
 pub fn eval_expr(tensor: Tensor, code: &str) -> Result<Tensor> {
     let mut engine = Engine::new();
+    engine.set_max_operations(100_000);
     engine.register_type::<Tensor>();
     engine.register_fn(
         "reshape",
@@ -479,7 +522,10 @@ fn normalize(
     }
 
     if let (Some(mean), Some(std)) = (mean, std) {
-        let axis = detect_channel_axis(&data, mean.len()).unwrap_or(data.ndim().saturating_sub(1));
+        let axis = detect_channel_axis(&data, mean.len()).ok_or_else(|| anyhow!("Normalization channel count does not match tensor"))?;
+        if std.len() != mean.len() || std.iter().any(|v| !v.is_finite() || *v <= 0.0) || mean.iter().any(|v| !v.is_finite()) {
+            return Err(anyhow!("Invalid normalization parameters"));
+        }
         for c in 0..mean.len() {
             let mean_val = mean[c];
             let std_val = std.get(c).copied().unwrap_or(1.0);

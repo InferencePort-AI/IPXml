@@ -3,7 +3,7 @@ id: ui
 title: UI Rendering
 ---
 
-The UI is generated dynamically based on the schema.
+The UI is generated dynamically based on the schema. Desktop mode supports declared layout rows. Browser mode displays inputs and outputs in manifest order, with no client-side script.
 
 ## Input Types
 
@@ -12,7 +12,7 @@ The UI is generated dynamically based on the schema.
 - `number_list` / `number_vector` / `vector` (grouped numeric fields)
 - `bool` / `checkbox`
 - `multiple_choice`, `multi_select`
-- `image`, `audio`, `video`, `file`, `path` (with upload + text entry)
+- `image`, `audio`, `video`, `file`, `path` (desktop file selection; browser upload only)
 
 ## Output Types
 
@@ -21,7 +21,7 @@ The UI is generated dynamically based on the schema.
 - `image`, `audio`, `video`, `file`, `path`
 - `scores` / `classes` (ranked labels)
 
-You can declare **multiple outputs** and they will render in the order listed in the schema.
+You can declare **multiple outputs**. Browser media outputs are not rendered in the preview; use desktop mode. Text fields can be used for UI controls and conditions, but the ONNX runner does not tokenize arbitrary text.
 
 ## Conditional Rendering
 

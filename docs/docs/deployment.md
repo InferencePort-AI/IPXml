@@ -1,0 +1,107 @@
+---
+id: deployment
+title: Inference server
+---
+
+IPXml's deployment runtime is a headless, persistent ONNX inference service. It does not require a GUI, Python environment or custom HTTP application. Each process hosts a single trusted deployment bundle and warms one or more independent session pipelines before accepting traffic.
+
+## Configure and run
+
+Build the server and compiler:
+
+```bash
+cargo build --locked --release -p ipxml-engine --features server --bin ipxml-serve
+cargo build --locked --release -p ipxml-cc
+```
+
+A single-model configuration can be as small as:
+
+```yaml
+name: my-model
+model:
+  path: model.onnx
+```
+
+Place model.onnx next to app.ipxml. When inputs and outputs are omitted, the server infers graph names and shapes, exposing float32 tensor inputs and outputs. For production manifests declare names, types, preprocessing, output decoding and pipeline bindings explicitly.
+
+```bash
+ipxml-cc cc --ipxml app.ipxml --out deployment.ipxmodel
+# Inject IPXML_API_KEY via your deployment secret manager (>=32 characters).
+ipxml-serve --bundle deployment.ipxmodel --workers 2 --threads 2
+```
+
+Default address: http://127.0.0.1:8080. Use --bind to explicitly set a private container interface. In production, use a private network, TLS-terminating gateway and a deployment-specific secret; this process does not implement public TLS, tenancy, artifact verification or billing.
+
+## HTTP interface
+
+| Method | Path | Authentication |
+| --- | --- | --- |
+| GET | /health/live | None |
+| GET | /health/ready | None |
+| GET | /v1/metadata | Bearer |
+| POST | /v1/predict | Bearer |
+
+Use actual graph input names (or manifest input IDs). A request body is a JSON object with one field per input. For a float32 input named features:
+
+```json
+{"features":{"dtype":"float32","shape":[1,3],"data":[10,2,3]}}
+```
+
+Numeric scalar/vector inputs, explicit tensor shapes (including dynamic dimensions), and boolean/text/choice controls are supported. Text controls are not automatically tokenized. Raw tensors bypass image decoding and implicit image normalization; explicitly declared preprocessing operations still run. Output type tensor returns shape and complete float32 data. Label, score and scalar outputs remain available.
+
+Responses include outputs and measured preprocessing, inference, extraction and postprocessing times. Timing excludes response transmission and is not a performance guarantee.
+
+## Capacity and scaling
+
+Set --workers to the number of independent warm pipelines and --threads to intra-operation threads per session. Each worker can hold a separate model copy: choose worker count from measured RAM and throughput. Requests unable to obtain a worker immediately return HTTP 503 with Retry-After rather than building an unbounded inference queue. Request bodies and tensor sizes are bounded. The host must also enforce ingress limits, total memory, CPU, timeouts and network access.
+
+Build a deployment image or mount a trusted bundle into a generic runner image. Start replicas on demand, route only after readiness succeeds, and scale or terminate replicas through your orchestrator. IPXml does not itself provision infrastructure or autoscale.
+
+## InferencePort integration contract
+
+InferencePort should own the public API, identity, quotas, metering and scheduler. On deployment creation it validates the artifact, selects a machine profile, allocates an isolated replica and injects the internal bearer secret. The data plane routes inference to a ready replica and handles capacity errors using a bounded retry policy. An individual IPXml replica is not a multitenant service.
+
+Current scope is float32 ONNX inference on the installed execution provider. CUDA/TensorRT, native integer token tensors, model generation loops, continuous batching, cancellation, GPU scheduling, container image publication and fleet autoscaling require further engineering and testing.
+
+## Direct repository deployments and external weights
+
+The server can load model graphs from a staged repository without compiling a bundle. This avoids reading a large graph into an intermediate Rust byte buffer, bypasses the portable bundle's size limits, and preserves the graph directory required to resolve ONNX external weights. The file-backed path does not guarantee that the backend can fit a model in RAM or VRAM.
+
+```sh
+ipxml-serve --manifest app.ipxml --artifact-root /models/staged-snapshot
+```
+
+The artifact root must be an immutable, materialized snapshot of a trusted repository. Hugging Face's cache often uses symlinks pointing outside the snapshot; materialize/copy the files into the isolated artifact root rather than handing the runner a symlink cache. Resolve and pin revisions in the control plane. This command does not download from Hugging Face or execute repository Python.
+
+External-data resolution is delegated to ONNX Runtime. Model files may reference other files; isolate each deployment filesystem before loading customer-supplied artifacts. The manifest path check alone is not a sandbox for native model execution.
+
+## Declarative adapter composition
+
+Each model input binding can source a request input, an earlier model output or a constant tensor. Input-level transforms run first, followed by per-binding transforms; the final tensor must match the graph input. Output transforms run before serialization. For example:
+
+```yaml
+models:
+  - id: encoder
+    path: encoder/model.onnx
+    inputs:
+      - name: features
+        source: workload
+  - id: head
+    path: head/model.onnx
+    inputs:
+      - name: weighted
+        source: encoder:weighted
+        preprocess:
+          - op: scale
+            factor: 0.5
+      - name: bias
+        constant:
+          shape: [1]
+          data: [5.0]
+```
+
+See the repository's examples/partitioned fixture for the complete manifest and external-weight test. HTTP image inputs can be provided as a JSON object with a base64 field; they are decoded in memory and passed through the declared preprocessing. The API does not accept client filesystem paths.
+
+New tensor operations include sigmoid, relu, tanh, exp, log, abs, sqrt, pow, l2_normalize, slice, gather and channel_normalize. For channel normalization specify the axis explicitly (1 for NCHW, 3 for NHWC) together with mean, std and optional scale. Use this instead of guessing the channel axis.
+
+Native tokenization, exact typed integer/half tensors, generation loops, named multi-input tensor expressions, custom decode algorithms and backend-specific execution remain open work. A repository with a custom Python-only model or unsupported operator cannot be made compatible merely by naming it in YAML.

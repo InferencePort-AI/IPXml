@@ -4,6 +4,7 @@ members = [
     "crates/ipxcs-core",
     "crates/ipxml-bundle",
     "crates/ipxml-ui-core",
+    "crates/ipxml-engine",
     "crates/ipxml-ui-egui",
     "crates/ipxml-cc",
     "crates/ipxml-runtime",

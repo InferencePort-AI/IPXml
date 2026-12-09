@@ -1,0 +1,32 @@
+name: Support workload estimator
+version: "0.1.0"
+model:
+  path: workload.onnx
+  inputs:
+    - name: features
+      source: workload
+inputs:
+  - id: workload
+    label: Queue details
+    type: number_list
+    fields:
+      - id: tickets
+        label: Open tickets
+        default: 10
+      - id: priority
+        label: Priority tickets
+        default: 2
+      - id: handoffs
+        label: Handoffs
+        default: 3
+    tensor:
+      shape: [1, 3]
+outputs:
+  - id: estimate
+    label: Estimated workload (minutes)
+    type: number
+    source: minutes
+layout:
+  rows:
+    - components: [workload]
+    - components: [estimate]

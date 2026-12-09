@@ -1,0 +1,23 @@
+name: Cached decoder
+recipe_version: 1
+models:
+  decoder: {path: decoder.onnx}
+inputs:
+  initial: {type: int64, shape: [1,1]}
+pipeline:
+  - op: constant
+    output: past
+    dtype: int64
+    shape: [1,1]
+    value: [0]
+  - op: generate
+    model: decoder
+    token_input: token
+    initial_token: initial
+    logits: logits
+    cache:
+      past: {initial: past, present: present}
+    max_new_tokens: 8
+    eos: [2]
+    output: tokens
+outputs: {tokens: tokens}

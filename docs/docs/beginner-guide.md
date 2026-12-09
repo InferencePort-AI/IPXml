@@ -50,7 +50,7 @@ layout:
 ## Step 3: Bundle the Model
 
 ```bash
-ipxml cc --ipxml app.ipxml --model model.onnx --out my_app.ipxmodel.import
+ipxml cc --ipxml app.ipxml --out my_app.ipxmodel.import
 ```
 
 ## Step 4: Run It
@@ -61,4 +61,4 @@ ipxml run my_app.ipxmodel.import
 
 ## That’s It
 
-You now have a working ML app with a UI—no code required.
+With a compatible model and matching input/output names, you have a runnable model interface. Check the actual model signature and preprocessing requirements before distributing it. Try the deterministic workload example in the getting started guide first.

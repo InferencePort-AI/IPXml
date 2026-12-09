@@ -1,0 +1,29 @@
+name: Parallel graphs with planned state
+recipe_version: 1
+advanced: true
+reclaim_unused: true
+fuse_elementwise: true
+models:
+  a: {path: batch.onnx}
+  b: {path: batch.onnx}
+inputs:
+  x: {type: float32, shape: [1,2]}
+pipeline:
+  - op: parallel
+    graphs:
+      - model: a
+        inputs: {x: x}
+        outputs: {y: a}
+      - model: b
+        inputs: {x: x}
+        outputs: {y: b}
+  - op: binary
+    operator: add
+    left: a
+    right: b
+    output: combined
+  - op: transform
+    source: combined
+    output: result
+    operations: [{op: scale, factor: 2.0}, {op: add, value: 1.0}, {op: relu}]
+outputs: {result: result}

@@ -2,8 +2,9 @@
 const sidebars = {
   main: [
     'index',
-    'bundles',
     'getting-started',
+    'deployment',
+    'recipes',
     'beginner-guide',
     'schema',
     'preprocess-postprocess',
@@ -18,6 +19,7 @@ const sidebars = {
       items: ['examples/mnist', 'examples/inception-v3']
     },
     'faq',
+    'product',
     'roadmap'
   ]
 };

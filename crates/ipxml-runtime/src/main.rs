@@ -13,15 +13,18 @@ use ipxml_bundle::{
 };
 use ipxml_schema::load_ipxml_from_str;
 use ipxml_ui_core::{InputValue, OutputValue, UiBackend, UiContext};
-use ipxml_ui_egui::{EguiBackend, ModelEntry, PipelineRunner, run_editor};
+use ipxml_ui_egui::{EguiBackend, run_editor};
+use ipxml_engine::{ModelEntry, PipelineRunner};
 use ort::session::Session;
 use ort::value::ValueType;
+
+mod product;
 
 use axum::{
     Router,
     extract::Multipart,
     extract::State,
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse},
     routing::{get, post},
 };
@@ -56,6 +59,21 @@ enum Commands {
         #[arg(long, default_value = "7860")]
         port: u16,
     },
+    /// Validate a source manifest and its referenced project files
+    Check {
+        #[arg(long)]
+        ipxml: PathBuf,
+    },
+    /// Print the manifest inside a bundle as JSON without executing a model
+    Inspect {
+        bundle: PathBuf,
+    },
+    /// Run one prediction with numeric JSON inputs and print JSON outputs
+    Predict {
+        bundle: PathBuf,
+        #[arg(long)]
+        input: PathBuf,
+    },
     /// Open graphical editor for .ipxml files
     Editor {
         /// Optional .ipxml file to open
@@ -75,43 +93,42 @@ fn main() -> anyhow::Result<()> {
         Commands::Cc { ipxml, out } => {
             let ipxml_source = fs::read_to_string(&ipxml)?;
             let app = load_ipxml_from_str(&ipxml_source)?;
-            let base_dir = ipxml.parent().unwrap_or_else(|| std::path::Path::new("."));
+            ipxml_schema::validate_app(&app).map_err(anyhow::Error::msg)?;
+            let base_dir = ipxml.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
             let models = collect_models_for_cc(&app, base_dir)?;
             let assets = collect_assets_for_cc(&app, base_dir)?;
             let out_path = out.unwrap_or_else(|| default_out_path(&ipxml, &app));
             create_bundle(&out_path, &app, &ipxml_source, &models, &assets)?;
             println!("Bundle created at {}", out_path.display());
         }
+        Commands::Check { ipxml } => {
+            let source = fs::read_to_string(&ipxml)?;
+            let app = load_ipxml_from_str(&source)?;
+            ipxml_schema::validate_app(&app).map_err(anyhow::Error::msg)?;
+            let base = ipxml.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
+            let models = collect_models_for_cc(&app, base)?;
+            let assets = collect_assets_for_cc(&app, base)?;
+            println!("Valid manifest: {} ({} model files, {} assets)", app.name, models.len(), assets.len());
+        }
+        Commands::Inspect { bundle } => {
+            let app = load_ipxml_from_str(&read_ipxml_from_bundle(&bundle)?)?;
+            ipxml_schema::validate_app(&app).map_err(anyhow::Error::msg)?;
+            println!("{}", serde_json::to_string_pretty(&app)?);
+        }
+        Commands::Predict { bundle, input } => {
+            let (app, models, labels) = prepare_bundle(&bundle)?;
+            let values = ipxml_engine::parse_inputs(&app, &fs::read_to_string(input)?)?;
+            let mut runner = PipelineRunner::new(models)?;
+            let outputs = runner.run(&app, &values, &labels)?;
+            println!("{}", serde_json::to_string_pretty(&ipxml_engine::json_outputs(outputs)?)?);
+        }
         Commands::Run {
             bundle,
             serve,
             port,
         } => {
-            let ipxml_source = read_ipxml_from_bundle(&bundle)?;
-            let mut app = load_ipxml_from_str(&ipxml_source)?;
-
-            let ctx = UiContext {
-                app_name: app.name.clone(),
-            };
-
-            let models = resolve_models(&app)?;
-            let model_entries = models
-                .into_iter()
-                .map(|model| {
-                    let bytes = read_model_from_bundle(&bundle, &model.path)?;
-                    Ok(ModelEntry {
-                        id: model.id,
-                        bytes,
-                        inputs: model.inputs,
-                        when: model.when,
-                        rules: model.rules,
-                    })
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?;
-
-            infer_missing_io(&mut app, &model_entries)?;
-
-            let labels = load_labels_from_bundle(&bundle, &app)?;
+            let (app, model_entries, labels) = prepare_bundle(&bundle)?;
+            let ctx = UiContext { app_name: app.name.clone() };
             if serve {
                 run_web(app, model_entries, labels, port)?;
             } else {
@@ -127,6 +144,33 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn prepare_bundle(bundle: &PathBuf) -> anyhow::Result<(ipxml_schema::IpxmlApp, Vec<ModelEntry>, HashMap<String, Vec<String>>)> {
+    let ipxml_source = read_ipxml_from_bundle(bundle)?;
+    let mut app = load_ipxml_from_str(&ipxml_source)?;
+    ipxml_schema::validate_app(&app).map_err(anyhow::Error::msg)?;
+
+    let models = resolve_models(&app)?;
+    let model_entries = models
+        .into_iter()
+        .map(|model| {
+            let bytes = read_model_from_bundle(bundle, &model.path)?;
+            Ok(ModelEntry {
+                id: model.id,
+                bytes,
+                file: None,
+                inputs: model.inputs,
+                when: model.when,
+                rules: model.rules,
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    infer_missing_io(&mut app, &model_entries)?;
+
+    let labels = load_labels_from_bundle(bundle, &app)?;
+    Ok((app, model_entries, labels))
+}
+
 fn collect_assets_for_cc(
     app: &ipxml_schema::IpxmlApp,
     base_dir: &std::path::Path,
@@ -137,8 +181,7 @@ fn collect_assets_for_cc(
         if !seen.insert(path.to_string()) {
             return Ok(());
         }
-        let full_path = base_dir.join(path);
-        let bytes = fs::read(&full_path)?;
+        let bytes = ipxml_bundle::read_project_file(base_dir, path, ipxml_bundle::MAX_ASSET_BYTES)?;
         assets.push(BundleAsset {
             path: path.to_string(),
             bytes,
@@ -177,8 +220,8 @@ fn collect_models_for_cc(
         }
         let mut out = Vec::new();
         for model in models {
-            let full_path = base_dir.join(&model.path);
-            let bytes = fs::read(&full_path)?;
+            if out.iter().any(|existing: &BundleModel| existing.path == model.path) { continue; }
+            let bytes = ipxml_bundle::read_project_file(base_dir, &model.path, ipxml_bundle::MAX_MODEL_BYTES)?;
             out.push(BundleModel {
                 path: model.path.clone(),
                 bytes,
@@ -191,8 +234,7 @@ fn collect_models_for_cc(
             "No model defined. Provide `model` or `models` in the schema."
         ));
     };
-    let full_path = base_dir.join(&model.path);
-    let bytes = fs::read(&full_path)?;
+    let bytes = ipxml_bundle::read_project_file(base_dir, &model.path, ipxml_bundle::MAX_MODEL_BYTES)?;
     Ok(vec![BundleModel {
         path: model.path.clone(),
         bytes,
@@ -305,6 +347,10 @@ fn resolve_models(app: &ipxml_schema::IpxmlApp) -> anyhow::Result<Vec<ModelResol
 
 fn infer_missing_io(app: &mut ipxml_schema::IpxmlApp, models: &[ModelEntry]) -> anyhow::Result<()> {
     if !app.inputs.is_empty() && !app.outputs.is_empty() {
+        if app.layout.rows.is_empty() {
+            app.layout.rows.push(ipxml_schema::LayoutRow { components: app.inputs.iter().map(|i| i.id.clone()).collect() });
+            app.layout.rows.push(ipxml_schema::LayoutRow { components: app.outputs.iter().map(|o| o.id.clone()).collect() });
+        }
         return Ok(());
     }
 
@@ -423,17 +469,17 @@ fn infer_input_kind(shape: &[usize]) -> (&'static str, Option<String>) {
             return ("image", Some("nhwc".to_string()));
         }
     }
-    let total = shape.iter().copied().filter(|d| *d > 0).product::<usize>();
-    if total <= 1 {
+    let total = shape.iter().copied().try_fold(1usize, |a, b| a.checked_mul(b));
+    if matches!(total, Some(0 | 1)) {
         ("number", None)
     } else {
-        ("text", None)
+        ("number_list", None)
     }
 }
 
 fn infer_output_kind(shape: &[usize]) -> &'static str {
-    let total = shape.iter().copied().filter(|d| *d > 0).product::<usize>();
-    if total <= 1 {
+    let total = shape.iter().copied().try_fold(1usize, |a, b| a.checked_mul(b));
+    if matches!(total, Some(0 | 1)) {
         return "number";
     }
     if shape.len() >= 2 {
@@ -473,6 +519,7 @@ struct WebState {
     app: ipxml_schema::IpxmlApp,
     labels: HashMap<String, Vec<String>>,
     runner: Mutex<PipelineRunner>,
+    port: u16,
 }
 
 fn run_web(
@@ -482,42 +529,60 @@ fn run_web(
     port: u16,
 ) -> anyhow::Result<()> {
     let runner = PipelineRunner::new(models)?;
-    let state = Arc::new(WebState {
-        app,
-        labels,
-        runner: Mutex::new(runner),
-    });
-
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+        let port = listener.local_addr()?.port();
+        let state = Arc::new(WebState { app, labels, runner: Mutex::new(runner), port });
         let app = Router::new()
             .route("/", get(index_handler))
+            .route("/health", get(health_handler))
             .route("/run", post(run_handler))
+            .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))
             .with_state(state);
-
-        let addr = format!("0.0.0.0:{port}");
-        println!("Web UI available at http://localhost:{port}");
-        let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
-        axum::serve(listener, app).await.unwrap();
-    });
-
-    Ok(())
+        println!("Local web UI available at http://127.0.0.1:{port}");
+        axum::serve(listener, app).await?;
+        Ok::<(), anyhow::Error>(())
+    })
 }
 
-async fn index_handler(State(state): State<Arc<WebState>>) -> Html<String> {
-    Html(render_page(&state.app, None, None))
+fn allowed_local_request(headers: &HeaderMap, port: u16) -> bool {
+    let Some(host) = headers.get("host").and_then(|h| h.to_str().ok()) else { return false; };
+    if host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}") {
+        return false;
+    }
+    headers.get("origin").is_none_or(|origin| origin.to_str().ok().is_some_and(|value| value == format!("http://{host}")))
+}
+
+async fn health_handler(State(state): State<Arc<WebState>>, headers: HeaderMap) -> impl IntoResponse {
+    if !allowed_local_request(&headers, state.port) { return StatusCode::FORBIDDEN.into_response(); }
+    axum::Json(serde_json::json!({"status":"ready","app":state.app.name})).into_response()
+}
+
+async fn index_handler(State(state): State<Arc<WebState>>, headers: HeaderMap) -> impl IntoResponse {
+    if !allowed_local_request(&headers, state.port) { return StatusCode::FORBIDDEN.into_response(); }
+    let inputs = state.app.inputs.iter().map(|spec| (spec.id.clone(), ipxml_ui_core::input_value_for_spec(spec))).collect::<HashMap<_, _>>();
+    Html(render_page(&state.app, Some(&inputs), None)).into_response()
 }
 
 async fn run_handler(
     State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
     mut multipart: Multipart,
 ) -> impl IntoResponse {
+    if !allowed_local_request(&headers, state.port) { return StatusCode::FORBIDDEN.into_response(); }
+    let mut uploads = product::Uploads::default();
     let mut input_map: HashMap<String, InputValue> = HashMap::new();
     for input in &state.app.inputs {
         input_map.insert(input.id.clone(), ipxml_ui_core::input_value_for_spec(input));
     }
 
-    while let Ok(Some(field)) = multipart.next_field().await {
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(_) => return (StatusCode::BAD_REQUEST, "Invalid or oversized form").into_response(),
+        };
         let name = field.name().unwrap_or("").to_string();
         if name.is_empty() {
             continue;
@@ -525,7 +590,7 @@ async fn run_handler(
         let file_name = field.file_name().map(|s| s.to_string());
         let bytes = match field.bytes().await {
             Ok(data) => data,
-            Err(_) => continue,
+            Err(_) => return (StatusCode::BAD_REQUEST, "Invalid or oversized field").into_response(),
         };
         if let Some((base_id, idx)) = parse_number_list_field_name(&name) {
             if let Some(spec) = state.app.inputs.iter().find(|i| i.id == base_id) {
@@ -534,7 +599,9 @@ async fn run_handler(
                     || spec.fields.is_some()
                 {
                     let text = String::from_utf8_lossy(&bytes).to_string();
-                    let parsed = text.trim().parse::<f64>().unwrap_or(0.0);
+                    let limit = web_vector_len(spec);
+                    if idx >= limit { return (StatusCode::BAD_REQUEST, "Invalid vector index").into_response(); }
+                    let Some(parsed) = product::finite_number(text.trim()) else { return (StatusCode::BAD_REQUEST, "Invalid number").into_response(); };
                     set_number_list_value(&mut input_map, &base_id, idx, parsed);
                     continue;
                 }
@@ -548,48 +615,38 @@ async fn run_handler(
         let kind = spec.kind.trim().to_ascii_lowercase();
 
         if matches!(kind.as_str(), "image" | "file" | "path" | "audio" | "video") {
-            if let Some(file_name) = file_name {
-                if !bytes.is_empty() {
-                    let path = write_temp_file(&bytes, &file_name);
-                    if kind == "audio" {
-                        input_map.insert(name, InputValue::AudioPath(path));
-                    } else if kind == "video" {
-                        input_map.insert(name, InputValue::VideoPath(path));
-                    } else {
-                        input_map.insert(name, InputValue::ImagePath(path));
-                    }
-                    continue;
-                }
-            }
-
-            let text = String::from_utf8_lossy(&bytes).trim().to_string();
-            if !text.is_empty() {
-                if kind == "audio" {
-                    input_map.insert(name, InputValue::AudioPath(text));
-                } else if kind == "video" {
-                    input_map.insert(name, InputValue::VideoPath(text));
-                } else {
-                    input_map.insert(name, InputValue::ImagePath(text));
-                }
-            }
+            if bytes.is_empty() { continue; }
+            let Some(file_name) = file_name else {
+                return (StatusCode::BAD_REQUEST, "Upload a file; server filesystem paths are not accepted").into_response();
+            };
+            let path = match uploads.write(&bytes, &file_name) {
+                Ok(path) => path,
+                Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "Unable to store upload").into_response(),
+            };
+            let value = match kind.as_str() {
+                "audio" => InputValue::AudioPath(path),
+                "video" => InputValue::VideoPath(path),
+                _ => InputValue::ImagePath(path),
+            };
+            input_map.insert(name, value);
             continue;
         }
 
-        if matches!(kind.as_str(), "bool" | "boolean") {
+        if matches!(kind.as_str(), "bool" | "boolean" | "checkbox") {
             input_map.insert(name, InputValue::Bool(true));
             continue;
         }
 
         let text = String::from_utf8_lossy(&bytes).to_string();
         if matches!(kind.as_str(), "number" | "float" | "int" | "integer") {
-            let parsed = text.trim().parse::<f64>().unwrap_or(0.0);
+            let Some(parsed) = product::finite_number(text.trim()) else { return (StatusCode::BAD_REQUEST, "Invalid number").into_response(); };
             input_map.insert(name, InputValue::Number(parsed));
         } else if kind == "multiple_choice" {
             input_map.insert(name, InputValue::Choice(text.trim().to_string()));
         } else if matches!(kind.as_str(), "number_list" | "number_vector" | "vector")
             || spec.fields.is_some()
         {
-            let parsed = text.trim().parse::<f64>().unwrap_or(0.0);
+            let Some(parsed) = product::finite_number(text.trim()) else { return (StatusCode::BAD_REQUEST, "Invalid number").into_response(); };
             input_map.insert(name, InputValue::NumberList(vec![parsed]));
         } else {
             input_map.insert(name, InputValue::Text(text));
@@ -597,7 +654,9 @@ async fn run_handler(
     }
 
     let outputs = {
-        let mut runner = state.runner.lock().unwrap();
+        let Ok(mut runner) = state.runner.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Runtime unavailable").into_response();
+        };
         runner.run(&state.app, &input_map, &state.labels)
     };
 
@@ -605,32 +664,20 @@ async fn run_handler(
         Ok(outputs) => {
             Html(render_page(&state.app, Some(&input_map), Some(&outputs))).into_response()
         }
-        Err(err) => {
-            let html = render_page(&state.app, Some(&input_map), None);
-            let html = format!("{html}<p style=\"color:#b91c1c;\">Run failed: {err}</p>");
-            (StatusCode::INTERNAL_SERVER_ERROR, Html(html)).into_response()
-        }
+        Err(_) => (StatusCode::UNPROCESSABLE_ENTITY, "Inference failed; check the model and inputs").into_response()
     }
-}
-
-fn write_temp_file(bytes: &[u8], filename: &str) -> String {
-    let mut path = std::env::temp_dir();
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let safe_name = filename.replace(['\\', '/', ':'], "_");
-    path.push(format!("ipxml_{ts}_{safe_name}"));
-    if let Ok(mut file) = std::fs::File::create(&path) {
-        let _ = std::io::Write::write_all(&mut file, bytes);
-    }
-    path.display().to_string()
 }
 
 fn parse_number_list_field_name(name: &str) -> Option<(String, usize)> {
     let (id, idx) = name.rsplit_once("__")?;
     let idx = idx.parse::<usize>().ok()?;
     Some((id.to_string(), idx))
+}
+
+fn web_vector_len(spec: &ipxml_schema::InputSpec) -> usize {
+    spec.fields.as_ref().map(|fields| fields.len()).or_else(|| {
+        spec.tensor.as_ref()?.shape.as_ref()?.iter().try_fold(1usize, |a, b| a.checked_mul(*b))
+    }).unwrap_or(1).clamp(1, 4096)
 }
 
 fn set_number_list_value(
@@ -657,10 +704,10 @@ fn render_page(
 ) -> String {
     let mut html = String::new();
     html.push_str("<!doctype html><html><head><meta charset=\"utf-8\" />");
-    html.push_str("<title>IPXml</title>");
+    html.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'\"><title>IPXml</title>");
     html.push_str("<style>");
     html.push_str(
-        "body{font-family:Inter,system-ui,Arial,sans-serif;background:#f5f7fb;padding:24px;}\
+        "*{box-sizing:border-box}body{font-family:system-ui,Arial,sans-serif;background:#f6f7f9;color:#18202a;padding:24px;max-width:820px;margin:auto;line-height:1.5}h1{letter-spacing:-.04em}pre{white-space:pre-wrap;overflow-wrap:anywhere}\
          .card{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:16px;margin-bottom:16px;}\
          label{display:block;font-weight:600;margin-bottom:6px;}\
          input[type=text],input[type=number],textarea{width:100%;padding:8px;border:1px solid #cbd5f5;border-radius:8px;}\
@@ -669,7 +716,8 @@ fn render_page(
          .btn{background:#2563eb;color:#fff;border:none;padding:10px 16px;border-radius:8px;font-weight:600;cursor:pointer;}",
     );
     html.push_str("</style></head><body>");
-    html.push_str(&format!("<h1>{}</h1>", app.name));
+    html.push_str("<small>IPXml / Local runtime</small>");
+    html.push_str(&format!("<h1>{}</h1>", product::escape(&app.name)));
     html.push_str("<form method=\"post\" action=\"/run\" enctype=\"multipart/form-data\">");
 
     for input in &app.inputs {
@@ -679,7 +727,7 @@ fn render_page(
         html.push_str("<div class=\"card\">");
         html.push_str(&format!(
             "<label for=\"{}\">{}</label>",
-            input.id, input.label
+            product::escape(&input.id), product::escape(&input.label)
         ));
         let kind = input.kind.trim().to_ascii_lowercase();
         match kind.as_str() {
@@ -700,22 +748,23 @@ fn render_page(
                                     .map(|field| field.default.unwrap_or(0.0))
                                     .collect::<Vec<_>>()
                             })
-                            .unwrap_or_else(|| vec![0.0])
+                            .unwrap_or_else(|| vec![0.0; web_vector_len(input)])
                     });
                 if let Some(fields) = &input.fields {
                     for (idx, field) in fields.iter().enumerate() {
                         let value = values.get(idx).copied().unwrap_or(0.0);
                         html.push_str(&format!(
                             "<label>{}</label><input type=\"number\" step=\"any\" name=\"{}__{}\" value=\"{}\" />",
-                            field.label, input.id, idx, value
+                            product::escape(&field.label), product::escape(&input.id), idx, value
                         ));
                     }
                 } else {
-                    for (idx, value) in values.iter().enumerate() {
+                    for idx in 0..web_vector_len(input) {
+                        let value = values.get(idx).copied().unwrap_or(0.0);
                         html.push_str(&format!(
                             "<label>Value {}</label><input type=\"number\" step=\"any\" name=\"{}__{}\" value=\"{}\" />",
                             idx + 1,
-                            input.id,
+                            product::escape(&input.id),
                             idx,
                             value
                         ));
@@ -732,7 +781,7 @@ fn render_page(
                     .unwrap_or("");
                 html.push_str(&format!(
                     "<textarea name=\"{}\" rows=\"4\">{}</textarea>",
-                    input.id, value
+                    product::escape(&input.id), product::escape(value)
                 ));
             }
             "number" | "float" | "int" | "integer" => {
@@ -745,34 +794,33 @@ fn render_page(
                     .unwrap_or(0.0);
                 html.push_str(&format!(
                     "<input type=\"number\" step=\"any\" name=\"{}\" value=\"{}\" />",
-                    input.id, value
+                    product::escape(&input.id), value
                 ));
             }
-            "bool" | "boolean" => {
+            "bool" | "boolean" | "checkbox" => {
+                let checked = inputs.and_then(|map| map.get(&input.id)).is_some_and(|v| matches!(v, InputValue::Bool(true)));
                 html.push_str(&format!(
-                    "<input type=\"checkbox\" name=\"{}\" />",
-                    input.id
+                    "<input type=\"checkbox\" name=\"{}\" {} />",
+                    product::escape(&input.id), if checked { "checked" } else { "" }
                 ));
             }
             "multiple_choice" => {
-                html.push_str(&format!("<select name=\"{}\">", input.id));
+                html.push_str(&format!("<select name=\"{}\">", product::escape(&input.id)));
                 if let Some(choices) = &input.choices {
                     for choice in choices {
                         let value = choice.value.clone().unwrap_or_else(|| choice.id.clone());
+                        let selected = inputs.and_then(|map| map.get(&input.id)).is_some_and(|v| matches!(v, InputValue::Choice(c) if c == &value));
                         html.push_str(&format!(
-                            "<option value=\"{}\">{}</option>",
-                            value, choice.label
+                            "<option value=\"{}\" {}>{}</option>",
+                            product::escape(&value), if selected { "selected" } else { "" }, product::escape(&choice.label)
                         ));
                     }
                 }
                 html.push_str("</select>");
             }
             "image" | "file" | "path" | "audio" | "video" => {
-                html.push_str(&format!("<input type=\"file\" name=\"{}\" />", input.id));
-                html.push_str(&format!(
-                    "<input type=\"text\" name=\"{}\" placeholder=\"or paste a file path\" />",
-                    input.id
-                ));
+                html.push_str(&format!("<input type=\"file\" name=\"{}\" />", product::escape(&input.id)));
+
             }
             _ => {
                 let value = inputs
@@ -784,7 +832,7 @@ fn render_page(
                     .unwrap_or("");
                 html.push_str(&format!(
                     "<input type=\"text\" name=\"{}\" value=\"{}\" />",
-                    input.id, value
+                    product::escape(&input.id), product::escape(value)
                 ));
             }
         }
@@ -801,25 +849,19 @@ fn render_page(
                 continue;
             }
             html.push_str("<div class=\"card\">");
-            html.push_str(&format!("<strong>{}</strong><br/>", output.label));
+            html.push_str(&format!("<strong>{}</strong><br/>", product::escape(&output.label)));
             if let Some(value) = outputs.get(&output.id) {
                 match value {
-                    OutputValue::Text(text) => html.push_str(&format!("<pre>{}</pre>", text)),
+                    OutputValue::Tensor { shape, data } => html.push_str(&format!("<p>Tensor shape {:?} ({} elements)</p><pre>{:?}</pre>", shape, data.len(), &data[..data.len().min(32)])),
+                    OutputValue::Text(text) => html.push_str(&format!("<pre>{}</pre>", product::escape(text))),
                     OutputValue::Number(num) => html.push_str(&format!("<p>{:.4}</p>", num)),
-                    OutputValue::ImagePath(path) => html.push_str(&format!("<p>{}</p>", path)),
-                    OutputValue::AudioPath(path) => {
-                        html.push_str(&format!("<audio controls src=\"{}\"></audio>", path))
-                    }
-                    OutputValue::VideoPath(path) => html.push_str(&format!(
-                        "<video controls style=\"max-width:100%;\" src=\"{}\"></video>",
-                        path
-                    )),
+                    OutputValue::ImagePath(_) | OutputValue::AudioPath(_) | OutputValue::VideoPath(_) => html.push_str("<p>Media output is available in the desktop runtime.</p>"),
                     OutputValue::ClassScores(scores) => {
                         html.push_str("<table><tr><th>Label</th><th>Score</th></tr>");
                         for (label, score) in scores.iter().take(20) {
                             html.push_str(&format!(
                                 "<tr><td>{}</td><td>{:.4}</td></tr>",
-                                label, score
+                                product::escape(label), score
                             ));
                         }
                         html.push_str("</table>");
@@ -879,6 +921,8 @@ fn eval_condition_web(expr: &str, inputs: Option<&HashMap<String, InputValue>>) 
                 InputValue::NumberList(v) => {
                     scope.push(id.as_str(), v.len() as i64);
                 }
+                InputValue::ImageBytes(data) => { scope.push(id.as_str(), data.len() as i64); }
+                InputValue::Tensor { data, .. } => { scope.push(id.as_str(), data.len() as i64); }
                 InputValue::Choices(v) => {
                     scope.push(id.as_str(), v.len() as i64);
                 }

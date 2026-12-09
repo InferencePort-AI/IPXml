@@ -1,0 +1,26 @@
+name: Real-model parity
+on:
+  workflow_dispatch:
+  push:
+    branches: ['product/ipxml-developer-preview']
+    paths: ['.github/workflows/model-parity.yml']
+permissions:
+  contents: read
+jobs:
+  minilm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build runtime
+        run: cargo build --locked --release -p ipxml-engine --bin ipxml-recipe
+      - name: Install reference-only dependencies
+        run: python -m pip install 'numpy==2.2.6' 'onnxruntime==1.22.0' 'tokenizers==0.22.2'
+      - name: Stage pinned model
+        run: target/release/ipxml-recipe stage --recipe examples/recipes/minilm.yaml --artifact-root "$RUNNER_TEMP/minilm" --max-bytes 200000000
+      - name: Compare with Python reference
+        run: python scripts/parity-minilm.py "$RUNNER_TEMP/minilm"

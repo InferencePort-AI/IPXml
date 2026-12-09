@@ -3,7 +3,7 @@ id: schema
 title: Schema Reference
 ---
 
-This page describes the `.ipxml` schema.
+This page describes the YAML-based `.ipxml` schema. Declared UI types do not imply support for arbitrary ONNX tensor types: the preview runner primarily supports float32 numeric and image inputs. Model bindings must match the ONNX signature.
 
 ## Top-Level
 
@@ -18,7 +18,7 @@ layout:
   rows: []
 ```
 
-`inputs`, `outputs`, and `layout` may be omitted. If missing, IPXml will infer inputs/outputs from the ONNX model and generate a default layout.
+`inputs`, `outputs`, and `layout` may be omitted. If missing, IPXml attempts to infer basic inputs/outputs from the ONNX model and generates a default layout. Explicit declarations are recommended, especially for multi-model pipelines.
 
 ### Multiple Models
 
@@ -35,6 +35,31 @@ models:
       - name: features
         source: encoder:output
 ```
+
+### Per-binding transformations and constants
+
+```yaml
+models:
+  - id: encoder
+    path: encoder/model.onnx
+    inputs:
+      - name: input
+        source: pixels
+  - id: head
+    path: head/model.onnx
+    inputs:
+      - name: embedding
+        source: encoder:features
+        preprocess:
+          - op: l2_normalize
+            axis: -1
+      - name: threshold
+        constant:
+          shape: [1]
+          data: [0.5]
+```
+
+Each binding supplies exactly one source or constant. Input-level preprocessing runs first, then binding-level preprocessing. The resulting tensor is checked against the graph's input shape. Previous-model outputs can be transformed before being passed to the next graph.
 
 ## InputSpec
 
@@ -106,7 +131,7 @@ Choice and media examples:
 ```yaml
 - id: output_id
   label: Output Label
-  type: text | number | scores | image | audio | video | file | path
+  type: text | number | scores | tensor | image | audio | video | file | path
   source: output_name_in_onnx   # defaults to id
   model: model_id               # required if multiple models are present
   postprocess:
@@ -149,7 +174,9 @@ labels:
 Supported `op` values:
 
 - `resize`, `center_crop`
-- `normalize`, `scale`, `cast`, `clip`
+- `normalize`, `channel_normalize`, `scale`, `cast`, `clip`
+- `sigmoid`, `relu`, `tanh`, `exp`, `log`, `abs`, `sqrt`, `pow`
+- `l2_normalize`, `slice`, `gather`
 - `transpose`, `reshape`, `squeeze`, `unsqueeze`
 - `softmax`, `arg_max`, `top_k`
 - `mat_mul`, `add`, `mul`, `div`, `sub`

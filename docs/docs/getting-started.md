@@ -1,56 +1,42 @@
 ---
 id: getting-started
-title: Getting Started
+title: Getting started
 ---
 
-## Quick Start
+## Build from source
 
-1. Write an `.ipxml` file describing inputs, outputs, and layout.
-2. Bundle the ONNX model + schema into a `.ipxmodel.import` file.
-3. Run the bundle with the runtime.
+Install Rust via rustup (the repository pins Rust 1.94.0) and a platform C/C++ toolchain. Linux builds may require pkg-config, X11/Wayland and OpenGL development libraries. The build downloads ONNX Runtime dependencies.
 
-```bash
-ipxml cc --ipxml examples/mnist/app.ipxml --model examples/mnist/mnist-8.onnx --out mnist.ipxmodel.import
-ipxml run mnist.ipxmodel.import
+```sh
+git clone https://github.com/sharktide/IPXml.git
+cd IPXml
+cargo build --locked --bin ipxml
 ```
 
-## Minimal Example
+Commands below use the built binary directly. On Windows use `target\debug\ipxml.exe`; if you install the executable onto your PATH, use `ipxml` instead.
 
-```yaml
-name: Demo
-version: "0.1.0"
-model:
-  path: model.onnx
-inputs:
-  - id: input
-    label: Image
-    type: image
-    tensor:
-      shape: [1, 3, 224, 224]
-      layout: nchw
-outputs:
-  - id: output
-    label: Scores
-    type: scores
-layout:
-  rows:
-    - components: [input]
-    - components: [output]
+## Run the workload estimator
+
+```sh
+target/debug/ipxml check --ipxml examples/workload/app.ipxml
+target/debug/ipxml cc --ipxml examples/workload/app.ipxml --out workload.ipxmodel.import
+target/debug/ipxml inspect workload.ipxmodel.import
+target/debug/ipxml predict workload.ipxmodel.import --input examples/workload/input.json
 ```
 
-### Auto-Infer (Fastest)
+Expected numeric result: `{"estimate": 17.0}`. The example is a synthetic linear ONNX graph, not a trained operational forecasting model.
 
-If you omit `inputs` and `outputs`, IPXml will infer them from the model and generate a basic layout automatically.
+```sh
+target/debug/ipxml run workload.ipxmodel.import --serve --port 7860
+```
 
-## Project Structure
+Open http://127.0.0.1:7860. To use the native desktop UI, omit `--serve`. Browser mode is local-only and intended for trusted bundles. The compiler refuses to overwrite existing output paths.
 
-- `.ipxml` file (schema)
-- `.onnx` file (model)
-- optional assets (labels, images, example inputs)
+## Bring your own model
 
-## If You’re New to Tensors
+1. Export a compatible ONNX model with float32 tensor inputs and place it inside your project directory.
+2. Create an `app.ipxml` manifest using the [schema reference](schema.md). Match ONNX input and output names explicitly.
+3. Check and compile the project, then run it with known test inputs.
+4. Transfer the bundle to a recipient with the compatible IPXml runtime installed.
 
-You don’t need to think about math. For images, just remember:
-
-- `[1, 3, 224, 224]` means 1 image, 3 color channels (RGB), 224x224 pixels.
-- IPXml converts your upload into that tensor for you.
+For image models, specify input dimensions, layout, normalization and any label assets. IPXml can infer basic controls from some model signatures when inputs or outputs are omitted, but explicitly defined manifests are recommended for reliable handoffs.
