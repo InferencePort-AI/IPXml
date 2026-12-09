@@ -179,3 +179,7 @@ classify returns ranked JSON objects with ID, optional label and score; softmax 
 ## Static typing
 
 Scaffolded recipes enable strict_types: true by default. Existing recipes can opt in. At startup the compiler checks statically known graph input dtypes, compatible fixed dimensions, host/device placement, numeric operation inputs, decoder cache dtypes and exportable outputs. Unknown dimensions and control-flow merges are conservatively treated as unknown; runtime validation still applies. This is not proof of numerical correctness or resource safety.
+
+## Dynamic tensor programs
+
+Advanced recipes support int_binary (checked exact int64 broadcasting), compare (int64 0/1 tensor), range (scalar int64 start/stop, signed step, exclusive stop), gather (runtime int64 indices, axis, negative indices), reshape_from and fill_from (shape provided by an int64 vector), and bounded rank-two float32 matmul. Repeat may declare index to expose its zero-based int64 iteration counter. ddim_from consumes float32 alpha and previous_alpha slots, enabling a schedule tensor to be indexed inside a loop without generating repeated YAML operations. These CPU operations have element/work ceilings; they are not arbitrary GPU kernels.

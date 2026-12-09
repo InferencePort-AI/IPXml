@@ -99,6 +99,31 @@ fn steps(steps_list:&[Step],sessions:&BTreeMap<String,Session>,s:&mut State)->Re
             Step::Transform{source,output,..}|Step::PadOrTrim{source,output,..}|Step::Stft{source,output,..}|Step::Mel{source,output,..}|Step::LogMel{source,output,..}=>{
                 expect(s,source,&f32kind())?;s.insert(output.clone(),f32kind());
             }
+            Step::IntBinary{left,right,output,..}|Step::Compare{left,right,output,..}=>{
+                expect(s,left,&int())?;expect(s,right,&int())?;s.insert(output.clone(),int());
+            }
+            Step::Range{start,stop,output,..}=>{
+                expect(s,start,&int())?;expect(s,stop,&int())?;s.insert(output.clone(),tensor(DType::Int64,Some(vec![0])));
+            }
+            Step::Gather{source,indices,output,..}|Step::ReshapeFrom{source,shape:indices,output}=>{
+                cpu(s,source,&[])?;expect(s,indices,&int())?;
+                let k=match read(s,source)?{Kind::Tensor{dtype,..}=>tensor(*dtype,None),_=>Kind::Unknown};
+                s.insert(output.clone(),k);
+            }
+            Step::FillFrom{shape,output,dtype,..}=>{
+                expect(s,shape,&tensor(DType::Int64,Some(vec![0])))?;
+                ensure!(!matches!(dtype,DType::String|DType::Bytes|DType::Messages),"Fill requires numeric dtype");
+                s.insert(output.clone(),tensor(*dtype,None));
+            }
+            Step::DdimFrom{sample,prediction,output,alpha,previous_alpha,..}=>{
+                for src in [sample,prediction,alpha,previous_alpha]{expect(s,src,&f32kind())?;}
+                s.insert(output.clone(),f32kind());
+            }
+            Step::Matmul{left,right,output}=>{
+                expect(s,left,&tensor(DType::Float32,Some(vec![0,0])))?;
+                expect(s,right,&tensor(DType::Float32,Some(vec![0,0])))?;
+                s.insert(output.clone(),tensor(DType::Float32,Some(vec![0,0])));
+            }
             Step::Binary{left,right,output,..}=>{
                 expect(s,left,&f32kind())?;expect(s,right,&f32kind())?;s.insert(output.clone(),f32kind());
             }
@@ -194,10 +219,10 @@ fn steps(steps_list:&[Step],sessions:&BTreeMap<String,Session>,s:&mut State)->Re
                 let mut a=s.clone();let mut b=s.clone();
                 steps(then,sessions,&mut a)?;steps(otherwise,sessions,&mut b)?;*s=join(&a,&b);
             }
-            Step::Repeat{count,steps:body,until}=>{
-                let mut a=s.clone();steps(body,sessions,&mut a)?;
+            Step::Repeat{count,steps:body,until,index}=>{
+                let mut a=s.clone();if let Some(i)=index{a.insert(i.clone(),tensor(DType::Int64,Some(vec![])));}steps(body,sessions,&mut a)?;
                 if let Some(c)=until{expect(&a,&c.source,&int())?;}
-                if *count>1{let mut b=a.clone();steps(body,sessions,&mut b)?;a=join(&a,&b);}
+                if *count>1{let mut b=a.clone();if let Some(i)=index{b.insert(i.clone(),tensor(DType::Int64,Some(vec![])));}steps(body,sessions,&mut b)?;a=join(&a,&b);}
                 *s=a;
             }
         }

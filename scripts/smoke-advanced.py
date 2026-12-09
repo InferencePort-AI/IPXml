@@ -61,3 +61,8 @@ print("Continuous recurrent decoding, independent cache rows and shrinking activ
 
 prompt=predict("prompt.yaml",{"prompt":"hello"})
 assert prompt["outputs"]["tokens"]["data"]==[2],prompt
+
+dynamic=predict("dynamic.yaml",{"start":1})
+assert dynamic["outputs"]["accumulated"]["data"]==[6],dynamic
+assert dynamic["outputs"]["selected"]["data"]==[2],dynamic
+assert dynamic["outputs"]["result"]["data"]==[3.0,3.0],dynamic

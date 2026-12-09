@@ -39,14 +39,15 @@ fn analyze(steps:&[Step],defined:&mut HashSet<String>,count:&mut usize)->Result<
     for step in steps {
         *count+=1;
         match step {
-            Step::Repeat{steps,until,count:iterations}=>{
+            Step::Repeat{steps,until,count:iterations,index}=>{
                 let mut body=defined.clone();
+                if let Some(i)=index {ensure!(!i.is_empty()&&i.len()<=128,"Invalid loop index");body.insert(i.clone());}
                 analyze(steps,&mut body,count)?;
                 if let Some(c)=until { ensure!(body.contains(&c.source),"Undefined loop condition {}",c.source); }
                 // The loop executes at least once, but an input needed at the start
                 // of iteration 2 must still exist at the end of iteration 1.
                 let mut second=body.clone(); let mut ignored=0;
-                if *iterations>1 {analyze(steps,&mut second,&mut ignored)?;}
+                if *iterations>1 {if let Some(i)=index{second.insert(i.clone());}analyze(steps,&mut second,&mut ignored)?;}
                 *defined=body;
             }
             Step::If{condition,then,otherwise}=>{
@@ -89,7 +90,12 @@ fn dependencies(step:&Step)->(Vec<&str>,Vec<&str>) {
         }
         Step::Parallel{graphs}=>(graphs.iter().flat_map(|g|g.inputs.values().map(String::as_str)).collect(),graphs.iter().flat_map(|g|g.outputs.values().map(String::as_str)).collect()),
         Step::Concat{sources,output,..}=>(sources.iter().map(String::as_str).collect(),vec![output]),
-        Step::Binary{left,right,output,..}=>(vec![left,right],vec![output]),
+        Step::Range{start,stop,output,..}=>(vec![start,stop],vec![output]),
+        Step::Gather{source,indices,output,..}=>(vec![source,indices],vec![output]),
+        Step::ReshapeFrom{source,shape,output}=>(vec![source,shape],vec![output]),
+        Step::FillFrom{shape,output,..}=>(vec![shape],vec![output]),
+        Step::DdimFrom{sample,prediction,alpha,previous_alpha,output,..}=>(vec![sample,prediction,alpha,previous_alpha],vec![output]),
+        Step::IntBinary{left,right,output,..}|Step::Compare{left,right,output,..}|Step::Matmul{left,right,output}|Step::Binary{left,right,output,..}=>(vec![left,right],vec![output]),
         Step::SequenceMeta{mask,attention,position}=>(vec![mask],vec![attention,position]),
         Step::MaskedMean{source,mask,output}=>(vec![source,mask],vec![output]),
         Step::Guidance{unconditioned,conditioned,output,..}=>(vec![unconditioned,conditioned],vec![output]),

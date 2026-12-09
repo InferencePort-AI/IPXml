@@ -142,6 +142,14 @@ pub enum Step {
     Reshape { source: String, output: String, shape: Vec<usize> },
     Concat { sources: Vec<String>, output: String, axis: usize },
     Binary { left: String, right: String, output: String, operator: Binary },
+    IntBinary { left:String,right:String,output:String,operator:Binary },
+    Compare { left:String,right:String,output:String,operator:Comparison },
+    Range { start:String,stop:String,step:i64,output:String },
+    Gather { source:String,indices:String,axis:usize,output:String },
+    Matmul { left:String,right:String,output:String },
+    ReshapeFrom { source:String,shape:String,output:String },
+    FillFrom { shape:String,output:String,dtype:DType,value:Value },
+    DdimFrom { sample:String,prediction:String,output:String,alpha:String,previous_alpha:String,#[serde(default)] prediction_type:PredictionType },
     Fill { output: String, dtype: DType, shape: Vec<usize>, value: Value },
     ShapeOf { source: String, output: String },
     Slice { source: String, output: String, axis: usize, start: usize, end: usize },
@@ -163,7 +171,7 @@ pub enum Step {
     Tokenize { source: String, pair: Option<String>, tokenizer: String, output: String, mask: String, token_type_ids: Option<String>, max_length: usize, #[serde(default)] pad_to_max: bool, pad_token: Option<String>, #[serde(default = "yes")] special_tokens: bool },
     Decode { source: String, tokenizer: String, output: String },
     Sample { source: String, output: String, #[serde(default)] temperature: f32, top_k: Option<usize>, top_p: Option<f32> },
-    Repeat { count: usize, #[serde(default)] until: Option<Condition>, steps: Vec<Step> },
+    Repeat { count: usize, #[serde(default)] until: Option<Condition>, index:Option<String>, steps: Vec<Step> },
     If { condition: Condition, then: Vec<Step>, #[serde(default)] otherwise: Vec<Step> },
 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -200,6 +208,9 @@ pub enum ChatFormat { Chatml, Llama3 }
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Binary { Add, Sub, Mul, Div, Min, Max }
+#[derive(Debug,Clone,Copy,Deserialize,Serialize)]
+#[serde(rename_all="snake_case")]
+pub enum Comparison { Eq,Ne,Lt,Le,Gt,Ge }
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ImageLayout { #[default] Nchw, Nhwc }
@@ -484,7 +495,7 @@ fn validate_steps(steps: &[Step], recipe: &Recipe, depth: usize, n: &mut usize) 
             }
             Step::Repeat { count, steps, .. } => { ensure!(recipe.advanced && *count > 0 && *count <= recipe.limits.steps, "Repeat requires advanced mode and bounded count"); validate_steps(steps, recipe, depth + 1, n)?; }
             Step::If { then, otherwise, .. } => { ensure!(recipe.advanced, "If requires advanced mode"); validate_steps(then, recipe, depth + 1, n)?; validate_steps(otherwise, recipe, depth + 1, n)?; }
-            Step::Emit { .. } | Step::Drop { .. } | Step::Cast { .. } | Step::Reshape { .. } | Step::Concat { .. } | Step::Sample { .. } | Step::Binary { .. } | Step::Fill { .. } | Step::ShapeOf { .. } | Step::Slice { .. } | Step::Alias { .. } => ensure!(recipe.advanced, "Low-level operation requires advanced: true"),
+            Step::IntBinary{..}|Step::Compare{..}|Step::Range{..}|Step::Gather{..}|Step::Matmul{..}|Step::ReshapeFrom{..}|Step::FillFrom{..}|Step::DdimFrom{..}|Step::Emit { .. } | Step::Drop { .. } | Step::Cast { .. } | Step::Reshape { .. } | Step::Concat { .. } | Step::Sample { .. } | Step::Binary { .. } | Step::Fill { .. } | Step::ShapeOf { .. } | Step::Slice { .. } | Step::Alias { .. } => ensure!(recipe.advanced, "Low-level operation requires advanced: true"),
             Step::Tokenize { max_length, tokenizer, .. } => {
                 ensure!((1..=32768).contains(max_length), "Invalid tokenizer length");
                 ipxml_schema::validate_relative_path(tokenizer).map_err(anyhow::Error::msg)?;
@@ -922,24 +933,13 @@ fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers:
                 }
                 put(state,output,make_tensor(*dtype,&v,None)?,e.limit)?;
             }
-            Step::Reshape { source, output, shape } => {
-                let n=check_shape(shape)?;
-                let t=get(state,source)?.cpu_tensor()?;
-                macro_rules! reshape { ($ty:ty)=>{{
-                    let (_,data)=t.try_extract_tensor::<$ty>()?;
-                    ensure!(data.len()==n,"Reshape element count mismatch");
-                    Slot::native(Tensor::from_array((shape.clone(),data.to_vec()))?.into_dyn())
-                }}; }
-                let slot=if t.try_extract_tensor::<f32>().is_ok(){reshape!(f32)}
-                else if t.try_extract_tensor::<f64>().is_ok(){reshape!(f64)}
-                else if t.try_extract_tensor::<half::f16>().is_ok(){reshape!(half::f16)}
-                else if t.try_extract_tensor::<half::bf16>().is_ok(){reshape!(half::bf16)}
-                else if t.try_extract_tensor::<i64>().is_ok(){reshape!(i64)}
-                else if t.try_extract_tensor::<i32>().is_ok(){reshape!(i32)}
-                else if t.try_extract_tensor::<i8>().is_ok(){reshape!(i8)}
-                else if t.try_extract_tensor::<u8>().is_ok(){reshape!(u8)}
-                else if t.try_extract_tensor::<bool>().is_ok(){reshape!(bool)}
-                else{bail!("Unsupported reshape tensor type")};
+            Step::Reshape {source,output,shape}=>{
+                let slot=reshape_slot(get(state,source)?,shape)?;
+                put(state,output,slot,e.limit)?;
+            }
+            Step::ReshapeFrom {source,shape,output}=>{
+                let shape=shape_value(get(state,shape)?)?;
+                let slot=reshape_slot(get(state,source)?,&shape)?;
                 put(state,output,slot,e.limit)?;
             }
             Step::Concat { sources, output, axis } => {
@@ -966,22 +966,13 @@ fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers:
                 };
                 put(state,output,slot,e.limit)?;
             }
-            Step::Fill { output, dtype, shape, value } => {
-                let n = check_shape(shape)?;
-                // Avoid building a giant JSON array: construct the native typed value directly.
-                macro_rules! fill { ($ty:ty, $v:expr) => {{ let v: $ty = $v; Slot::native(Tensor::from_array((shape.clone(),vec![v;n]))?.into_dyn()) }}; }
-                let slot = match dtype {
-                    DType::Float32 => { let v = value.as_f64().context("Expected number")? as f32; ensure!(v.is_finite(),"Non-finite fill"); fill!(f32,v) }
-                    DType::Float64 => { let v=value.as_f64().context("Expected number")?; ensure!(v.is_finite(),"Non-finite fill");fill!(f64,v) }
-                    DType::Float16 => { let v=half::f16::from_f64(value.as_f64().context("Expected number")?);ensure!(v.is_finite(),"Non-finite fill");fill!(half::f16,v) }
-                    DType::Bfloat16 => { let v=half::bf16::from_f64(value.as_f64().context("Expected number")?);ensure!(v.is_finite(),"Non-finite fill");fill!(half::bf16,v) }
-                    DType::Int8 => fill!(i8,i8::try_from(value.as_i64().context("Expected int8")?)?),
-                    DType::Uint8 => fill!(u8,u8::try_from(value.as_u64().context("Expected uint8")?)?),
-                    DType::Int64 => fill!(i64,value.as_i64().context("Expected int64")?),
-                    DType::Int32 => fill!(i32,i32::try_from(value.as_i64().context("Expected int32")?)?),
-                    DType::Bool => fill!(bool,value.as_bool().context("Expected bool")?),
-                    _ => bail!("Fill supports numeric tensors"),
-                };
+            Step::Fill {output,dtype,shape,value}=>{
+                let slot=fill_slot(*dtype,shape,value)?;
+                put(state,output,slot,e.limit)?;
+            }
+            Step::FillFrom {output,dtype,shape,value}=>{
+                let shape=shape_value(get(state,shape)?)?;
+                let slot=fill_slot(*dtype,&shape,value)?;
                 put(state,output,slot,e.limit)?;
             }
             Step::ShapeOf { source, output } => {
@@ -1005,6 +996,52 @@ fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers:
                     else if t.try_extract_tensor::<half::bf16>().is_ok() { slice!(half::bf16) }
                     else { bail!("Slice dtype unsupported"); };
                 put(state,output,slot,e.limit)?;
+            }
+            Step::IntBinary{left,right,output,operator}=>{
+                let a=int_array(get(state,left)?)?;let b=int_array(get(state,right)?)?;
+                let shape=broadcast_shape(a.shape(),b.shape())?;
+                let a=a.broadcast(IxDyn(&shape)).context("Broadcast left")?;
+                let b=b.broadcast(IxDyn(&shape)).context("Broadcast right")?;
+                let data=a.iter().zip(b.iter()).map(|(&x,&y)|match operator{
+                    Binary::Add=>x.checked_add(y),Binary::Sub=>x.checked_sub(y),Binary::Mul=>x.checked_mul(y),Binary::Div=>x.checked_div(y),Binary::Min=>Some(x.min(y)),Binary::Max=>Some(x.max(y))
+                }.context("Integer arithmetic overflow or division by zero")).collect::<Result<Vec<_>>>()?;
+                put(state,output,Slot::native(Tensor::from_array((shape,data))?.into_dyn()),e.limit)?;
+            }
+            Step::Compare{left,right,output,operator}=>{
+                let a=int_array(get(state,left)?)?;let b=int_array(get(state,right)?)?;
+                let shape=broadcast_shape(a.shape(),b.shape())?;
+                let a=a.broadcast(IxDyn(&shape)).context("Broadcast left")?;let b=b.broadcast(IxDyn(&shape)).context("Broadcast right")?;
+                let data=a.iter().zip(b.iter()).map(|(&x,&y)|i64::from(match operator{
+                    Comparison::Eq=>x==y,Comparison::Ne=>x!=y,Comparison::Lt=>x<y,Comparison::Le=>x<=y,Comparison::Gt=>x>y,Comparison::Ge=>x>=y,
+                })).collect::<Vec<_>>();
+                put(state,output,Slot::native(Tensor::from_array((shape,data))?.into_dyn()),e.limit)?;
+            }
+            Step::Range{start,stop,step,output}=>{
+                let a=int_scalar(get(state,start)?)? as i128;let b=int_scalar(get(state,stop)?)? as i128;let d=*step as i128;
+                ensure!(d!=0,"Range step cannot be zero");
+                let n=if (d>0&&b>a)||(d<0&&b<a){((b-a).abs()+d.abs()-1)/d.abs()}else{0};
+                ensure!(n<=crate::MAX_TENSOR_ELEMENTS as i128,"Range length limit");
+                let data=(0..n).map(|i|i64::try_from(a+i*d).context("Range overflow")).collect::<Result<Vec<_>>>()?;
+                put(state,output,Slot::native(Tensor::from_array((vec![data.len()],data))?.into_dyn()),e.limit)?;
+            }
+            Step::Gather{source,indices,axis,output}=>{
+                let (_,idx)=get(state,indices)?.cpu_tensor()?.try_extract_tensor::<i64>()?;
+                ensure!(idx.len()<=crate::MAX_TENSOR_ELEMENTS,"Gather index limit");
+                let slot=gather_slot(get(state,source)?,idx,*axis)?;
+                put(state,output,slot,e.limit)?;
+            }
+            Step::Matmul{left,right,output}=>{
+                let a=float_array(get(state,left)?)?.into_dimensionality::<ndarray::Ix2>()?;
+                let b=float_array(get(state,right)?)?.into_dimensionality::<ndarray::Ix2>()?;
+                ensure!(a.ncols()==b.nrows(),"Matmul inner dimension mismatch");
+                check_shape(&[a.nrows(),b.ncols()])?;
+                ensure!(a.nrows().checked_mul(a.ncols()).and_then(|v|v.checked_mul(b.ncols())).is_some_and(|n|n<=256*1024*1024),"CPU matmul work limit");
+                put(state,output,from_float(a.dot(&b).into_dyn())?,e.limit)?;
+            }
+            Step::DdimFrom{sample,prediction,output,alpha,previous_alpha,prediction_type}=>{
+                let x=float_array(get(state,sample)?)?;let p=float_array(get(state,prediction)?)?;
+                let a=float_scalar(get(state,alpha)?)?;let prev=float_scalar(get(state,previous_alpha)?)?;
+                put(state,output,from_float(super::processors::ddim(x,p,a,prev,*prediction_type)?)?,e.limit)?;
             }
             Step::Binary { left, right, output, operator } => {
                 let a = float_array(get(state,left)?)?;
@@ -1167,7 +1204,14 @@ fn execute(steps: &[Step], sessions: &mut BTreeMap<String, Session>, tokenizers:
                 let token=sample(&last,*temperature,*top_k,*top_p,&mut e.rng)?;
                 put(state,output,Slot::native(Tensor::from_array((vec![1,1],vec![token as i64]))?.into_dyn()),e.limit)?;
             }
-            Step::Repeat { count, until, steps } => { for _ in 0..*count { e.tick()?; execute(steps,sessions,tokenizers,image_processors,state,e)?; if let Some(c) = until { if condition(state,c)? { break; } } } }
+            Step::Repeat { count, until, index, steps } => {
+                for i in 0..*count {
+                    e.tick()?;
+                    if let Some(name)=index {put(state,name,Slot::native(Tensor::from_array((Vec::<usize>::new(),vec![i as i64]))?.into_dyn()),e.limit)?;}
+                    execute(steps,sessions,tokenizers,image_processors,state,e)?;
+                    if let Some(c)=until {if condition(state,c)?{break;}}
+                }
+            }
             Step::If { condition: c, then, otherwise } => { let chosen = if condition(state,c)? { then } else { otherwise }; execute(chosen,sessions,tokenizers,image_processors,state,e)?; }
         }
         ensure!(Instant::now() <= e.deadline && !e.cancelled.load(std::sync::atomic::Ordering::Relaxed), "Recipe execution deadline exceeded or cancelled");
@@ -1266,4 +1310,82 @@ fn last_logits(value:&DynValue)->Result<Vec<f32>>{
     extract!(half::f16,|v:&half::f16|v.to_f32());
     extract!(half::bf16,|v:&half::bf16|v.to_f32());
     bail!("Logits must be float32, float16 or bfloat16")
+}
+
+fn fill_slot(dtype:DType,shape:&[usize],value:&Value)->Result<Slot>{
+    let n = check_shape(shape)?;
+    // Avoid building a giant JSON array: construct the native typed value directly.
+    macro_rules! fill { ($ty:ty, $v:expr) => {{ let v: $ty = $v; Slot::native(Tensor::from_array((shape.to_vec(),vec![v;n]))?.into_dyn()) }}; }
+    let slot = match dtype {
+        DType::Float32 => { let v = value.as_f64().context("Expected number")? as f32; ensure!(v.is_finite(),"Non-finite fill"); fill!(f32,v) }
+        DType::Float64 => { let v=value.as_f64().context("Expected number")?; ensure!(v.is_finite(),"Non-finite fill");fill!(f64,v) }
+        DType::Float16 => { let v=half::f16::from_f64(value.as_f64().context("Expected number")?);ensure!(v.is_finite(),"Non-finite fill");fill!(half::f16,v) }
+        DType::Bfloat16 => { let v=half::bf16::from_f64(value.as_f64().context("Expected number")?);ensure!(v.is_finite(),"Non-finite fill");fill!(half::bf16,v) }
+        DType::Int8 => fill!(i8,i8::try_from(value.as_i64().context("Expected int8")?)?),
+        DType::Uint8 => fill!(u8,u8::try_from(value.as_u64().context("Expected uint8")?)?),
+        DType::Int64 => fill!(i64,value.as_i64().context("Expected int64")?),
+        DType::Int32 => fill!(i32,i32::try_from(value.as_i64().context("Expected int32")?)?),
+        DType::Bool => fill!(bool,value.as_bool().context("Expected bool")?),
+        _ => bail!("Fill supports numeric tensors"),
+    };
+
+    Ok(slot)
+}
+
+fn int_array(slot:&Slot)->Result<ArrayD<i64>>{
+    let (shape,data)=slot.cpu_tensor()?.try_extract_tensor::<i64>()?;
+    ensure!(dims(shape)?<=crate::MAX_TENSOR_ELEMENTS,"CPU materialization limit");
+    Ok(ArrayD::from_shape_vec(IxDyn(&shape.iter().map(|&x|x as usize).collect::<Vec<_>>()),data.to_vec())?)
+}
+fn float_scalar(slot:&Slot)->Result<f32>{
+    let (_,data)=slot.cpu_tensor()?.try_extract_tensor::<f32>()?;
+    ensure!(data.len()==1&&data[0].is_finite(),"Expected finite float32 scalar");Ok(data[0])
+}
+fn shape_value(slot:&Slot)->Result<Vec<usize>>{
+    let (shape,data)=slot.cpu_tensor()?.try_extract_tensor::<i64>()?;
+    ensure!(shape.len()==1&&data.len()<=8,"Expected rank-one shape tensor");
+    let shape=data.iter().map(|&v|usize::try_from(v).context("Negative or overflowing shape")).collect::<Result<Vec<_>>>()?;
+    check_shape(&shape)?;Ok(shape)
+}
+fn broadcast_shape(a:&[usize],b:&[usize])->Result<Vec<usize>>{
+    let rank=a.len().max(b.len());let mut shape=vec![1;rank];
+    for i in 0..rank{
+        let x=a.len().checked_sub(i+1).map(|j|a[j]).unwrap_or(1);
+        let y=b.len().checked_sub(i+1).map(|j|b[j]).unwrap_or(1);
+        ensure!(x==y||x==1||y==1,"Incompatible broadcast shape");
+        shape[rank-i-1]=if x==1{y}else{x};
+    }
+    check_shape(&shape)?;Ok(shape)
+}
+fn reshape_slot(slot:&Slot,shape:&[usize])->Result<Slot>{
+    let n=check_shape(shape)?;let t=slot.cpu_tensor()?;
+    macro_rules! typed{($ty:ty)=>{
+        if let Ok((_,data))=t.try_extract_tensor::<$ty>(){
+            ensure!(data.len()==n,"Reshape element count mismatch");
+            return Ok(Slot::native(Tensor::from_array((shape.to_vec(),data.to_vec()))?.into_dyn()));
+        }
+    }}
+    typed!(f32);typed!(f64);typed!(half::f16);typed!(half::bf16);typed!(i64);typed!(i32);typed!(i8);typed!(u8);typed!(bool);
+    bail!("Unsupported reshape dtype")
+}
+fn gather_slot(slot:&Slot,idx:&[i64],axis:usize)->Result<Slot>{
+    let t=slot.cpu_tensor()?;
+    let ort::value::ValueType::Tensor{shape,..}=t.dtype()else{bail!("Expected dense tensor")};
+    ensure!(dims(shape)?<=crate::MAX_TENSOR_ELEMENTS&&axis<shape.len(),"Gather shape/axis limit");
+    let mut shape=shape.iter().map(|&x|x as usize).collect::<Vec<_>>();
+    let len=shape[axis] as i64;
+    let indices=idx.iter().map(|&v|{
+        let i=if v<0{v.checked_add(len).context("Gather index overflow")?}else{v};
+        ensure!(i>=0&&i<len,"Gather index out of bounds");Ok(i as usize)
+    }).collect::<Result<Vec<_>>>()?;
+    let original=shape.clone();shape[axis]=indices.len();check_shape(&shape)?;
+    macro_rules! typed{($ty:ty)=>{
+        if let Ok((_,data))=t.try_extract_tensor::<$ty>(){
+            let arr=ArrayD::from_shape_vec(IxDyn(&original),data.to_vec())?;
+            let selected=arr.select(Axis(axis),&indices);
+            return Ok(Slot::native(Tensor::from_array(selected)?.into_dyn()));
+        }
+    }}
+    typed!(f32);typed!(f64);typed!(half::f16);typed!(half::bf16);typed!(i64);typed!(i32);typed!(i8);typed!(u8);typed!(bool);
+    bail!("Unsupported gather dtype")
 }
