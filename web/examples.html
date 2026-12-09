@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="description" content="Working examples from the IPXml repository, with explicit inputs, graph bindings and outputs."><meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'none'; img-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"><title>Inference recipes — IPXml</title><link rel="stylesheet" href="styles.css"><link rel="icon" href="icon.svg" type="image/svg+xml"></head>
+<body><a class="skip" href="#main">Skip to content</a><header><nav class="wrap nav" aria-label="Main navigation"><a class="brand" href="index.html"><img src="icon.svg" width="29" height="29" alt="">IPXml</a><div class="links"><a href="index.html">Overview</a><a href="examples.html" aria-current="page">Examples</a><a href="runtime.html">Runtime</a><a href="https://ipxml.readthedocs.io/en/latest/">Documentation</a><a href="https://github.com/InferencePort-AI/IPXml">GitHub ↗</a></div></nav></header><main id="main" class="wrap"><section class="page-title"><h1>Inference recipes</h1><p class="lead">A recipe describes the work surrounding a model graph. Start with an existing example and adjust its graph signatures, preprocessing and output semantics to match your model.</p><p><a href="https://github.com/InferencePort-AI/IPXml/tree/main/examples/recipes">Browse source examples ↗</a></p></section><section class="section"><div class="section-head"><h2>Sentence embeddings</h2><p>The pinned MiniLM recipe has been compared against a Python ONNX Runtime reference. Both authoring formats implement tokenization, model inference, masked mean pooling and normalization.</p></div><div class="compare"><figure class="code"><figcaption>minilm.yaml</figcaption><pre><code>name: MiniLM sentence embeddings
+recipe_version: 1
+reclaim_unused: true
+repository:
+  id: sentence-transformers/all-MiniLM-L6-v2
+  revision: fa97f6e7cb1a59073dff9e6b13e2715cf7475ac9
+  files: [onnx/model.onnx, tokenizer.json]
+models:
+  encoder: {path: onnx/model.onnx}
+inputs:
+  text: {type: string}
+pipeline:
+  - op: tokenize
+    source: text
+    tokenizer: tokenizer.json
+    output: input_ids
+    mask: attention_mask
+    token_type_ids: token_type_ids
+    max_length: 256
+  - op: infer
+    model: encoder
+    inputs: {input_ids: input_ids, attention_mask: attention_mask, token_type_ids: token_type_ids}
+    outputs: {last_hidden_state: hidden}
+  - op: masked_mean
+    source: hidden
+    mask: attention_mask
+    output: pooled
+  - op: transform
+    source: pooled
+    output: normalized
+    operations: [{op: l2_normalize, axis: -1}]
+outputs: {embedding: normalized}</code></pre></figure><figure class="code"><figcaption>minilm.repy</figcaption><pre><code>repository(
+    id="sentence-transformers/all-MiniLM-L6-v2",
+    revision="fa97f6e7cb1a59073dff9e6b13e2715cf7475ac9",
+    files=["onnx/model.onnx", "tokenizer.json"]
+)
+options(reclaim_unused=True)
+encoder = onnx("onnx/model.onnx")
+tok = tokenizer_file("tokenizer.json")
+
+@inference
+def predict(text: str) {
+    tokens = tok.encode(text, max_length=256)
+    hidden = encoder(input_ids=tokens.ids,
+                     attention_mask=tokens.mask,
+                     token_type_ids=tokens.types).last_hidden_state
+    embedding = hidden |&gt; masked_mean(?, tokens.mask) |&gt; l2_normalize(?, axis=-1)
+    return {"embedding": embedding}
+}</code></pre></figure></div><div class="actions"><a class="button" href="https://github.com/InferencePort-AI/IPXml/blob/main/examples/recipes/minilm.yaml">YAML source ↗</a><a class="button" href="https://github.com/InferencePort-AI/IPXml/blob/main/examples/recipes/minilm.repy">REPY source ↗</a></div><figure class="code"><figcaption>Run the YAML example</figcaption><pre><code>target/release/ipxml-recipe stage --recipe examples/recipes/minilm.yaml --artifact-root ./snapshot
+# Save {"text":"Example sentence"} as input.json
+target/release/ipxml-recipe predict --recipe examples/recipes/minilm.yaml --artifact-root ./snapshot --input input.json</code></pre></figure></section><section class="section split"><div><h2>Parallel graphs</h2><p>Independent model calls can run in parallel when explicitly requested. This deterministic synthetic fixture combines two graph outputs and applies scalar transformations. It is an execution test, not a performance benchmark.</p><a href="https://github.com/InferencePort-AI/IPXml/blob/main/examples/recipes/parallel.yaml">Full example ↗</a></div><figure class="code"><figcaption>parallel.yaml</figcaption><pre><code>name: Parallel graphs with planned state
+recipe_version: 1
+advanced: true
+reclaim_unused: true
+fuse_elementwise: true
+models:
+  a: {path: batch.onnx}
+  b: {path: batch.onnx}
+inputs:
+  x: {type: float32, shape: [1,2]}
+pipeline:
+  - op: parallel
+    graphs:
+      - model: a
+        inputs: {x: x}
+        outputs: {y: a}
+      - model: b
+        inputs: {x: x}
+        outputs: {y: b}
+  - op: binary
+    operator: add
+    left: a
+    right: b
+    output: combined
+  - op: transform
+    source: combined
+    output: result
+    operations: [{op: scale, factor: 2.0}, {op: add, value: 1.0}, {op: relu}]
+outputs: {result: result}</code></pre></figure></section><section class="section split"><div><h2>Cached generation</h2><p>Explicitly bind past and present cache tensors, choose stopping conditions, and bound generation. This synthetic decoder demonstrates the instruction rather than a complete production language model.</p><a href="https://ipxml.readthedocs.io/en/latest/recipes/">Generation and tensor reference ↗</a></div><figure class="code"><figcaption>generate-cached.yaml</figcaption><pre><code>name: Cached decoder
+recipe_version: 1
+models:
+  decoder: {path: decoder.onnx}
+inputs:
+  initial: {type: int64, shape: [1,1]}
+pipeline:
+  - op: constant
+    output: past
+    dtype: int64
+    shape: [1,1]
+    value: [0]
+  - op: generate
+    model: decoder
+    token_input: token
+    initial_token: initial
+    logits: logits
+    cache:
+      past: {initial: past, present: present}
+    max_new_tokens: 8
+    eos: [2]
+    output: tokens
+outputs: {tokens: tokens}</code></pre></figure></section><section class="section split"><div><h2>Dynamic tensor operations</h2><p>Advanced recipes support named integer arithmetic, loop counters, gathering and dynamically provided shapes. Model-specific adapters can use these primitives without Python runtime code.</p><a href="https://github.com/InferencePort-AI/IPXml/blob/main/examples/recipes/dynamic.yaml">Dynamic tensor fixture ↗</a></div><figure class="code"><figcaption>dynamic.yaml</figcaption><pre><code>name: Dynamic typed tensor operations
+recipe_version: 1
+advanced: true
+strict_types: true
+models:
+  graph: {path: batch.onnx}
+inputs:
+  start: {type: int64}
+pipeline:
+  - {op: constant, output: stop, dtype: int64, value: 4}
+  - {op: range, start: start, stop: stop, step: 1, output: ids}
+  - {op: constant, output: one, dtype: int64, value: 1}
+  - {op: constant, output: accumulated, dtype: int64, value: 0}
+  - op: repeat
+    count: 3
+    index: i
+    steps:
+      - {op: int_binary, left: i, right: one, operator: add, output: j}
+      - {op: int_binary, left: accumulated, right: j, operator: add, output: accumulated}
+  - {op: gather, source: ids, indices: one, axis: 0, output: selected}
+  - {op: constant, output: dims, dtype: int64, value: [1, 2]}
+  - {op: fill_from, shape: dims, dtype: float32, value: 3, output: x}
+  - {op: infer, model: graph, inputs: {x: x}, outputs: {y: y}}
+  - {op: reshape_from, source: y, shape: dims, output: result}
+outputs: {accumulated: accumulated, selected: selected, result: result}</code></pre></figure></section></main><footer class="wrap footer"><span>IPXml · Developer preview</span><div><a href="https://github.com/InferencePort-AI/IPXml/issues">Issues</a><a href="https://github.com/InferencePort-AI/IPXml/releases">Releases</a><a href="https://ipxml.readthedocs.io/en/latest/">Reference</a></div></footer></body></html>
