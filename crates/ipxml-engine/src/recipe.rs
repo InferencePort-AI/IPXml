@@ -44,6 +44,9 @@ pub struct Recipe {
     /// Fuse consecutive scalar elementwise operations without reordering arithmetic.
     #[serde(default)]
     pub fuse_elementwise: bool,
+    /// Reject statically known graph/operation type and shape mismatches.
+    #[serde(default)]
+    pub strict_types: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -588,6 +591,7 @@ impl RecipeRunner {
         let mut image_processors=HashMap::new();
         collect_processors(&recipe.pipeline,&root,&mut image_processors)?;
         verify_invocations(&recipe.pipeline, &sessions)?;
+        if recipe.strict_types { super::types::check(&recipe,&sessions)?; }
         if recipe.batchable {
             let Step::Infer {model,..}=&recipe.pipeline[0] else {unreachable!()};
             let graph=&sessions[model];

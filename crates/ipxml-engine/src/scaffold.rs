@@ -59,12 +59,12 @@ pub fn scaffold(root:&Path,relative:&str,name:&str,profile:&str,tokenizer:Option
         }
         _=>bail!("Unknown scaffold profile"),
     }
-    let recipe:Recipe=serde_json::from_value(json!({"name":name,"recipe_version":1,"reclaim_unused":true,"models":{"graph":{"path":relative}},"inputs":inputs,"pipeline":pipeline,"outputs":outputs}))?;
+    let recipe:Recipe=serde_json::from_value(json!({"name":name,"recipe_version":1,"reclaim_unused":true,"strict_types":true,"models":{"graph":{"path":relative}},"inputs":inputs,"pipeline":pipeline,"outputs":outputs}))?;
     recipe.validate()?;
     Ok(recipe)
 }
 
-fn tensor_signature(value:&ValueType)->Result<(DType,Vec<usize>)>{
+pub(crate) fn tensor_signature(value:&ValueType)->Result<(DType,Vec<usize>)>{
     let ValueType::Tensor{ty,shape,..}=value else{bail!("Only dense tensors can be scaffolded")};
     // Match the backend's public enum representation, not graph names.
     let dtype=match format!("{ty:?}").as_str(){
