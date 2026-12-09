@@ -30,4 +30,4 @@ CPU execution and a pinned MiniLM embedding recipe have reference tests. CUDA an
 
 IPXml does not provision machines or manage a fleet. Run it locally or deploy the server with your own orchestrator. Native model execution is not sandboxed by recipe validation or content locks. Use trusted artifacts and appropriate process, filesystem, network and resource isolation.
 
-See [Inference server](deployment.md) for deployment requirements and [Roadmap](roadmap.md) for current limitations.
+See [Inference server](deployment.md) for deployment requirements and [Compatibility and development status](roadmap.md) for current limitations.

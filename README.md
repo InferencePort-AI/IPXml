@@ -77,8 +77,8 @@ The same pipeline runner is used by the desktop, browser and headless interfaces
 
 Install Rust via rustup (the repository pins Rust 1.94.0) and a platform C/C++ build toolchain. Cargo resolves native GUI and ONNX Runtime dependencies at build time; some platforms may need additional system libraries. See the [getting started guide](docs/docs/getting-started.md).
 
-IPXml is developed as an independent deployment toolchain. Hosted orchestration, authenticated sharing, GPU execution guarantees and support for arbitrary model formats are future work, not current release claims.
+IPXml runs locally or on infrastructure you operate. Machine provisioning, fleet orchestration and tenant isolation are outside the runtime's scope.
 
 ## Typed recipes
 
-Use the opt-in `recipe_version: 1` language for named typed tensors, native tokenizer processing, graph invocations, bounded recurrent state, image/audio adapters and advanced graph options. Existing `.ipxml` manifests remain supported. See [Typed inference recipes](docs/docs/recipes.md) for examples, artifact staging, CLI and streaming. GPU and cloud deployment require separate validation.
+Use the opt-in `recipe_version: 1` language for named typed tensors, native tokenizer processing, graph invocations, bounded recurrent state, image/audio adapters and advanced graph options. Existing `.ipxml` manifests remain supported. See [Typed inference recipes](docs/docs/recipes.md) for examples, artifact staging, CLI and streaming. See [REPY compiler plugin](docs/docs/repy.md) for the optional source-language frontend. Accelerator execution requires hardware-specific validation.
