@@ -45,7 +45,11 @@ for name in ("index.html", "examples.html", "runtime.html"):
         target = root / (parsed.path or name)
         assert target.is_file(), (name, href)
         if parsed.fragment:
-            assert parsed.fragment in page.ids, (name, href)
+            destination = page
+            if target != root / name:
+                destination = Page()
+                destination.feed(target.read_text(encoding="utf-8"))
+            assert parsed.fragment in destination.ids, (name, href)
     if name == "examples.html":
         for fixture in ("minilm.yaml", "minilm.repy", "parallel.yaml", "generate-cached.yaml", "dynamic.yaml"):
             actual = (root.parent/"examples"/"recipes"/fixture).read_text(encoding="utf-8").strip()
