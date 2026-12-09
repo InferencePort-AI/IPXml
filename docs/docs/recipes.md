@@ -67,7 +67,7 @@ limits:
   state_bytes: 134217728
 ```
 
-The host --threads ceiling bounds per-session threads. Defaults preserve ONNX Runtime optimization behavior. Overrides can increase memory, decrease performance or alter numerical results; benchmark each recipe. Arbitrary session config strings and native libraries are not exposed to customer YAML. Step/time/state ceilings are interpreter limits, not hard native execution cancellation or total process memory limits.
+The host --threads ceiling bounds per-session threads. Defaults preserve ONNX Runtime optimization behavior. Overrides can increase memory, decrease performance or alter numerical results; benchmark each recipe. Arbitrary session config strings and native libraries are not exposed to recipe YAML. Step/time/state ceilings are interpreter limits, not hard native execution cancellation or total process memory limits.
 
 ## Artifacts
 

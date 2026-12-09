@@ -1,10 +1,10 @@
 # IPXml
 
-**Replace handwritten ONNX inference adapters with YAML.**
+A standalone declarative inference language and native ONNX runtime.
 
-IPXml is a Rust-based declarative inference language and execution engine. It is designed to express the model adapter — input conversion, preprocessing, graph composition and output decoding — without a custom Python inference script. Describe models, tensor transformations, inference pipelines and outputs in a YAML-based `.ipxml` manifest, then serve the packaged model through a persistent inference API. Desktop and browser interfaces are optional consumers of the same engine.
+IPXml is a Rust-based declarative inference language and execution engine. It is designed to express the model adapter — input conversion, preprocessing, graph composition and output decoding — without a custom Python inference script. Describe models, tensor transformations, inference pipelines and outputs in a typed YAML recipe or compile REPY source to the same format. Application manifests and bundles provide an additional local execution path. Desktop and browser interfaces are optional consumers of the same engine.
 
-**Status: developer preview.** IPXml is a single-deployment runtime designed to sit behind an infrastructure control plane. It is not yet a hosted cloud service. Current support focuses on compatible float32 ONNX models; production isolation, GPU scheduling and generative model serving remain future work.
+**Status: developer preview.** IPXml is a standalone single-deployment runtime for local and self-hosted use. Typed recipes support native numeric tensors, tokenization, cached generation, bounded control flow and CPU batching. Accelerator execution requires hardware-specific validation. Native graph execution is not sandboxed.
 
 ## Deploy a model with minimal configuration
 
@@ -73,12 +73,12 @@ The same pipeline runner is used by the desktop, browser and headless interfaces
 - [MNIST image classifier](examples/mnist/app.ipxml)
 - [Inception v3 image classifier](examples/inception_v3/app.ipxml)
 - [Schema reference](docs/docs/schema.md) · [CLI reference](docs/docs/cli.md)
-- [Product overview and pilot plan](docs/docs/product.md) · [Security and limitations](SECURITY.md)
+- [Runtime capabilities](docs/docs/product.md) · [Security and limitations](SECURITY.md)
 
 Install Rust via rustup (the repository pins Rust 1.94.0) and a platform C/C++ build toolchain. Cargo resolves native GUI and ONNX Runtime dependencies at build time; some platforms may need additional system libraries. See the [getting started guide](docs/docs/getting-started.md).
 
-IPXml is developed as an independent deployment toolchain. Hosted orchestration, authenticated sharing, GPU execution guarantees and support for arbitrary model formats are future work, not current release claims.
+IPXml runs locally or on infrastructure you operate. Machine provisioning, fleet orchestration and tenant isolation are outside the runtime's scope.
 
 ## Typed recipes
 
-Use the opt-in `recipe_version: 1` language for named typed tensors, native tokenizer processing, graph invocations, bounded recurrent state, image/audio adapters and advanced graph options. Existing `.ipxml` manifests remain supported. See [Typed inference recipes](docs/docs/recipes.md) for examples, artifact staging, CLI and streaming. GPU and cloud deployment require separate validation.
+Use the opt-in `recipe_version: 1` language for named typed tensors, native tokenizer processing, graph invocations, bounded recurrent state, image/audio adapters and advanced graph options. Existing `.ipxml` manifests remain supported. See [Typed inference recipes](docs/docs/recipes.md) for examples, artifact staging, CLI and streaming. See [REPY compiler plugin](docs/docs/repy.md) for the optional source-language frontend. Accelerator execution requires hardware-specific validation.

@@ -10,7 +10,8 @@ Basic controls can be inferred from some ONNX model signatures when inputs or ou
 Yes. Provide `labels.inline` or `labels.path`.
 
 ## Is GPU supported?
-The preview uses ONNX Runtime with CPU tensor operations. GPU execution is not guaranteed.
+
+The application manifest path uses CPU tensor operations. Typed recipes support explicit CUDA and TensorRT execution provider configuration in compatible builds; physical GPU validation is incomplete. See [typed inference recipes](recipes.md).
 
 ## Can I embed this UI?
 The native UI backend is based on egui. A stable third-party embedding SDK is not part of the preview.

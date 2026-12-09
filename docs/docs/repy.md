@@ -4,7 +4,7 @@ The separately installable `ipxml-repy` compiler plugin translates a restricted 
 
 ## Install from source (preview)
 
-Install the REPY compiler SDK from its reviewed plugin API branch/commit, then install this package:
+Install the REPY compiler SDK with compiler plugin API v1, then install this package:
 
 ```sh
 python -m pip install -e /path/to/restructuredpython
@@ -14,7 +14,7 @@ ipxml-recipe stage --recipe model.recipe.yaml --artifact-root ./snapshot
 ipxml-recipe check --recipe model.recipe.yaml --artifact-root ./snapshot
 ```
 
-The SDK must contain `restructuredpython.plugins` API v1; the existing 2.6.0 release alone may not contain it yet. The preview has not been published. Use a pinned reviewed SDK checkout. Existing YAML recipes remain fully supported.
+The SDK must expose `restructuredpython.plugins` API v1. The IPXml plugin is currently distributed as source in this repository. Use a compatible, pinned SDK version. Existing YAML recipes remain fully supported.
 
 ## Example
 
@@ -35,7 +35,7 @@ def predict(text: str) {
 
 Model/tokenizer declarations, pinned repository metadata, typed parameters, named outputs, graph calls, multi-output `infer`, explicit `bound_infer`, tokenizer encode/decode, native preprocessing/postprocessing, scalar transforms, tensor arithmetic, literal-bounded `for i in range(N)`, integer-equality branches, and advanced `native` instructions. Use `Tensor[float32, 1, 0]` for a rank-two input with a dynamic second axis. Shared symbolic dimensions, arbitrary functions, imports, dynamic Python, arbitrary templates and general grammar extensions are not supported. All calls are statically recognized and unsupported constructs fail. `options(advanced=True)` enables low-level operations and control flow. `native("generate", model="decoder", initial_token=first, ...)` accepts explicit recipe fields; known variable references become slot names and literal strings stay strings. The Rust validator is authoritative; REPY `--check` checks lowering only, not actual graph types or resources.
 
-The SDK does not import or run customer source. Installed plugins themselves are trusted executable code; pin and review them, restrict the build environment, and validate/lock staged model artifacts before running isolated workers. No auto-installation or customer-provided plugin discovery is permitted for managed builds.
+The SDK does not import or run inference source. Installed plugins themselves are trusted executable code; pin and review them, restrict the build environment, and validate/lock staged model artifacts before running isolated workers. Only activate trusted installed plugins; do not install or activate packages based on untrusted inference source.
 
 ### Low-level execution
 

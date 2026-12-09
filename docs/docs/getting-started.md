@@ -8,7 +8,7 @@ title: Getting started
 Install Rust via rustup (the repository pins Rust 1.94.0) and a platform C/C++ toolchain. Linux builds may require pkg-config, X11/Wayland and OpenGL development libraries. The build downloads ONNX Runtime dependencies.
 
 ```sh
-git clone https://github.com/sharktide/IPXml.git
+git clone https://github.com/InferencePort-AI/IPXml.git
 cd IPXml
 cargo build --locked --bin ipxml
 ```

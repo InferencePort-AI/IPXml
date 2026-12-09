@@ -1,19 +1,27 @@
 ---
 id: index
-title: IPXml
+title: IPXml documentation
 slug: /
 sidebar_position: 0
 ---
 
-# Package models as applications
+IPXml is a standalone declarative inference language and native Rust runtime for compatible ONNX models. A recipe defines preprocessing, graph invocations, intermediate tensors, control flow and postprocessing without requiring a Python inference script.
 
-IPXml turns compatible ONNX model exports into runnable application bundles. Define inputs, outputs and tensor transformations in a YAML-based manifest, compile it, and open the same bundle with a native interface or a local browser. Numeric predictions can also be scripted from the command line.
+There are two authoring formats:
 
-IPXml is currently a developer preview for trusted local workloads.
+- **Typed recipes:** YAML with `recipe_version: 1`, or REPY compiled to the same recipe format. Use these for typed tensor pipelines and headless inference.
+- **Application manifests:** YAML-based `.ipxml` files for portable bundles, local interfaces and simpler model pipelines.
 
-## Start here
+## Reference
 
-- [Getting started](getting-started.md): build IPXml and run a complete deterministic example.
-- [Schema reference](schema.md): describe a model, pipeline, preprocessing and output.
-- [CLI reference](cli.md): validate, compile, inspect, run and predict.
-- [Product and pilot](product.md): use cases, demo and release boundaries.
+| Topic | Description |
+| --- | --- |
+| [Getting started](getting-started.md) | Build the tools and run a deterministic example. |
+| [Typed inference recipes](recipes.md) | Inputs, operations, graph bindings, control flow and artifact staging. |
+| [REPY compiler plugin](repy.md) | Optional source-language frontend. |
+| [Inference server](deployment.md) | Run a persistent HTTP service on your own infrastructure. |
+| [Schema reference](schema.md) | Application manifests and layout definitions. |
+| [CLI reference](cli.md) | Validate, compile, inspect and run applications. |
+| [Runtime capabilities](product.md) | Supported execution paths and limitations. |
+
+IPXml is a developer preview. Model compatibility depends on exported graph signatures, operators, preprocessing and the installed execution provider.

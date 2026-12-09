@@ -1,38 +1,30 @@
 ---
 id: roadmap
-title: Roadmap
+title: Compatibility and development status
 ---
 
-## Mission
+This page records implemented capabilities and remaining technical limitations. It is not a release schedule.
 
-Replace model-specific Python inference scripts with declarative, reusable YAML recipes. Serving is a consumer of the recipe engine, not the defining feature.
+## Validated paths
 
-## Current preview
+- CPU typed recipe execution, cached decoding, parallel graphs, microbatching and experimental CPU continuous decoding on synthetic fixtures.
+- Pinned MiniLM embeddings compared with a Python ONNX Runtime reference, including REPY-generated recipes.
+- Restricted non-root CPU container smoke test.
+- CUDA/TensorRT feature compilation.
 
-- Versioned typed recipe interpreter, native Hugging Face tokenizer integration, public revision-pinned artifact staging, recurrent state and advanced session controls (new work requires CI validation).
+These checks do not establish universal model compatibility or a GPU performance advantage.
 
-- File-backed ONNX repositories and external-data resolution, portable small-model bundles.
-- Ordered model graphs with named inputs/outputs, per-binding transforms and literal tensors.
-- Float32 tensor transforms, image decoding, output decoding and raw tensors.
-- Persistent inference server with readiness, authentication, bounded workers and timing.
+## Current limitations
 
-## Priority: recipe completeness
+| Area | Limitation |
+| --- | --- |
+| Model formats | Compatible ONNX graphs only; external weights must be staged with their graphs. |
+| Processors | Selected image, audio and tokenizer configurations; not arbitrary Hugging Face Python processors. |
+| Generation | Explicit cache mappings and bounded loops; no GPU paged KV-cache scheduler. |
+| Continuous decoding | Experimental CPU gather/scatter; shape-compatible groups and final-token responses only. |
+| Hardware | Physical GPU parity and performance testing remain incomplete. |
+| Memory | Interpreter limits do not bound all native allocations; use host resource enforcement. |
+| Isolation | No native graph sandbox or built-in multitenant service. |
+| Artifact locks | Declared files only; immutable roots and trusted lock delivery are required. |
 
-1. Extend native typed operators, add device-local transforms and validate large cache workloads.
-2. Expand Hugging Face processor configuration and chat templates; verify tokenizer behavior against reference pipelines.
-3. Named tensor expressions: combine inputs and intermediate tensors, broadcasting, concatenation, slicing, padding, pooling, reductions and model-specific decode operators.
-4. Expand generation and continuous batching, model-specific KV cache handling, token streaming, diffusion schedulers and multimodal pipelines.
-5. Artifact resolution: pin Hugging Face commit revisions, materialize only declared graphs/sidecars/tokenizers/configs into isolated immutable snapshots. No remote Python execution by default.
-6. Backend/hardware selection: CPU, GPU execution providers, precision, graph optimizations, memory policies and large-model compatibility.
-
-## Compatibility gates
-
-Maintain executable recipes and golden output comparisons against the original reference pipeline. Cover vision classification/detection, text embeddings, encoder-decoder models, autoregressive models, diffusion and audio separately. A model family is supported only after validating representative graph signatures, preprocessing, output semantics and resource requirements. Not every Hugging Face repository contains ONNX or uses supported operators; report unsupported recipes clearly.
-
-## Deployment gates
-
-InferencePort owns artifact verification, network isolation, quotas, request cancellation, billing, autoscaling and replica lifecycle. Release only tested runtime builds; no public multi-tenant deployment until resource limits and isolation are independently verified.
-
-## Next validation and optimization gates
-
-The runtime now includes a compiled definite-assignment/last-use plan, independent graph parallelism, state limits, explicit cached generation, stateless dynamic microbatching, elementary CPU operation fusion, audio spectral processing, DDIM, named chat formats, and selected HF image processor configuration support. These are not a universal compiler or full generation scheduler. Remaining gates include production-scale GPU continuous batching with paged KV caches, reusable tensor pools, device-local kernels, physical GPU benchmarks, additional processor/template and scheduler families, broader real-model parity, and isolated fleet rollout. CPU shape-compatible continuous decoding and explicit I/O binding are implemented as preview paths. MiniLM reference parity and CUDA/TensorRT feature compilation passed; these are not GPU performance results.
+Broader reference parity, device-resident allocation reuse, processor coverage and GPU scheduling are areas of ongoing development. Consult the recipe and deployment reference for currently supported options.

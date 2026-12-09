@@ -1,4 +1,4 @@
-# Example only: the control plane must provision the namespace, secret,
+# Example only: the deployer must provision the namespace, secret,
 # immutable model PVC, private image, service account and gateway.
 apiVersion: apps/v1
 kind: Deployment
@@ -70,10 +70,11 @@ spec:
     matchLabels: {app: ipxml-example}
   policyTypes: [Ingress, Egress]
   egress: []
+  # Replace both selectors with your gateway's actual namespace and pod labels.
   ingress:
     - from:
         - namespaceSelector:
-            matchLabels: {kubernetes.io/metadata.name: inferenceport-gateway}
+            matchLabels: {kubernetes.io/metadata.name: ipxml-gateway}
           podSelector:
-            matchLabels: {app: inferenceport-gateway}
+            matchLabels: {app: ipxml-gateway}
       ports: [{protocol: TCP, port: 8080}]

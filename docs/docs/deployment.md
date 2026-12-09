@@ -3,7 +3,7 @@ id: deployment
 title: Inference server
 ---
 
-IPXml's deployment runtime is a headless, persistent ONNX inference service. It does not require a GUI, Python environment or custom HTTP application. Each process hosts a single trusted deployment bundle and warms one or more independent session pipelines before accepting traffic.
+IPXml's deployment runtime is a headless, persistent ONNX inference service. It does not require a GUI, Python environment or custom HTTP application. Each process hosts one trusted application manifest, bundle or typed recipe and warms one or more independent session pipelines before accepting traffic.
 
 ## Configure and run
 
@@ -30,7 +30,7 @@ ipxml-cc cc --ipxml app.ipxml --out deployment.ipxmodel
 ipxml-serve --bundle deployment.ipxmodel --workers 2 --threads 2
 ```
 
-Default address: http://127.0.0.1:8080. Use --bind to explicitly set a private container interface. In production, use a private network, TLS-terminating gateway and a deployment-specific secret; this process does not implement public TLS, tenancy, artifact verification or billing.
+Default address: http://127.0.0.1:8080. Use --bind to explicitly set a private container interface. In production, use a private network, TLS-terminating gateway and a deployment-specific secret; this process does not implement public TLS, tenancy or billing. For typed recipes, optional declared-content verification is available via an artifact lock.
 
 ## HTTP interface
 
@@ -57,11 +57,11 @@ Set --workers to the number of independent warm pipelines and --threads to intra
 
 Build a deployment image or mount a trusted bundle into a generic runner image. Start replicas on demand, route only after readiness succeeds, and scale or terminate replicas through your orchestrator. IPXml does not itself provision infrastructure or autoscale.
 
-## InferencePort integration contract
+## Deployment responsibilities
 
-InferencePort should own the public API, identity, quotas, metering and scheduler. On deployment creation it validates the artifact, selects a machine profile, allocates an isolated replica and injects the internal bearer secret. The data plane routes inference to a ready replica and handles capacity errors using a bounded retry policy. An individual IPXml replica is not a multitenant service.
+IPXml provides a single-deployment inference process. Configure authentication at the gateway, network and filesystem isolation, request limits, resource quotas, replica lifecycle and scaling in your deployment environment. Use a separate process or stronger isolation boundary for each trust domain.
 
-Current scope is float32 ONNX inference on the installed execution provider. CUDA/TensorRT, native integer token tensors, model generation loops, continuous batching, cancellation, GPU scheduling, container image publication and fleet autoscaling require further engineering and testing.
+The legacy application manifest path uses float32 tensors. For native typed tensors, tokenizer integration, generation, streaming, accelerator configuration and batching, use [typed inference recipes](recipes.md). The repository includes a CPU Dockerfile and an example Kubernetes configuration. Accelerator compilation does not guarantee physical GPU compatibility.
 
 ## Direct repository deployments and external weights
 
@@ -71,9 +71,9 @@ The server can load model graphs from a staged repository without compiling a bu
 ipxml-serve --manifest app.ipxml --artifact-root /models/staged-snapshot
 ```
 
-The artifact root must be an immutable, materialized snapshot of a trusted repository. Hugging Face's cache often uses symlinks pointing outside the snapshot; materialize/copy the files into the isolated artifact root rather than handing the runner a symlink cache. Resolve and pin revisions in the control plane. This command does not download from Hugging Face or execute repository Python.
+The artifact root must be an immutable, materialized snapshot of a trusted repository. Hugging Face's cache often uses symlinks pointing outside the snapshot; materialize/copy the files into the isolated artifact root rather than handing the runner a symlink cache. Resolve and pin revisions before staging. This command does not download from Hugging Face or execute repository Python.
 
-External-data resolution is delegated to ONNX Runtime. Model files may reference other files; isolate each deployment filesystem before loading customer-supplied artifacts. The manifest path check alone is not a sandbox for native model execution.
+External-data resolution is delegated to ONNX Runtime. Model files may reference other files; isolate each deployment filesystem before loading untrusted artifacts. The manifest path check alone is not a sandbox for native model execution.
 
 ## Declarative adapter composition
 
@@ -104,4 +104,6 @@ See the repository's examples/partitioned fixture for the complete manifest and 
 
 New tensor operations include sigmoid, relu, tanh, exp, log, abs, sqrt, pow, l2_normalize, slice, gather and channel_normalize. For channel normalization specify the axis explicitly (1 for NCHW, 3 for NHWC) together with mean, std and optional scale. Use this instead of guessing the channel axis.
 
-Native tokenization, exact typed integer/half tensors, generation loops, named multi-input tensor expressions, custom decode algorithms and backend-specific execution remain open work. A repository with a custom Python-only model or unsupported operator cannot be made compatible merely by naming it in YAML.
+The typed recipe format supports native tokenization, typed integer/half tensors, bounded generation, named multi-input tensor operations and explicit backend configuration. The application manifest format has a more limited operation set. A repository with a custom Python-only model or unsupported operator cannot be made compatible merely by naming it in YAML.
+
+The example Kubernetes NetworkPolicy permits ingress from pods labeled `app: ipxml-gateway` in the namespace `ipxml-gateway`. Replace both selectors with the actual gateway namespace and pod labels before applying the example. Other ingress is denied by default.
