@@ -14,6 +14,14 @@ impl NativeTokenizer {
     pub fn encode(&mut self, text: &str, pair: Option<&str>, max_length: usize, pad: bool, pad_token: Option<&str>, special: bool) -> Result<Encoded> {
         ensure!(text.len().saturating_add(pair.map(str::len).unwrap_or(0)) <= 1024 * 1024,"Text exceeds byte limit");
         ensure!((1..=32768).contains(&max_length),"Invalid token length");
+        // tokenizers computes a special-token subtraction while configuring
+        // truncation even when encode will not add special tokens. Reject an
+        // impossible budget before passing it into that native library.
+        let overhead = self.inner.get_post_processor().map(|p| {
+            use tokenizers::PostProcessor;
+            p.added_tokens(pair.is_some())
+        }).unwrap_or(0);
+        ensure!(max_length>overhead,"Token limit must exceed tokenizer postprocessor overhead");
         let mut truncation = self.inner.get_truncation().cloned().unwrap_or_default();
         truncation.max_length = max_length;
         truncation.stride = 0;

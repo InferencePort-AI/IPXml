@@ -12,7 +12,7 @@ pipeline:
     tokenizer: tokenizer.json
     output: ids
     mask: mask
-    max_length: 1
+    max_length: 8
     special_tokens: false
   - op: constant
     output: past

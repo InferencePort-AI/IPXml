@@ -66,3 +66,9 @@ dynamic=predict("dynamic.yaml",{"start":1})
 assert dynamic["outputs"]["accumulated"]["data"]==[6],dynamic
 assert dynamic["outputs"]["selected"]["data"]==[2],dynamic
 assert dynamic["outputs"]["result"]["data"]==[3.0,3.0],dynamic
+
+bad=root/"too-short-tokenizer.yaml"
+bad.write_text((examples/"prompt.yaml").read_text().replace("max_length: 8","max_length: 1"))
+raw=root/"bad-tokenizer-input.json";raw.write_text(json.dumps({"prompt":"hello"}))
+p=subprocess.run([str(cli),"predict","--recipe",str(bad),"--artifact-root",str(root),"--input",str(raw)],capture_output=True,text=True)
+assert p.returncode!=0 and "panicked" not in p.stderr,p.stderr

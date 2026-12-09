@@ -215,6 +215,10 @@ fn continuous_loop(mut decoder:ipxml_engine::recipe::continuous::Decoder,
     }
 }
 
+struct RequestGuard(Arc<AtomicBool>);
+impl Drop for RequestGuard{fn drop(&mut self){self.0.store(true,Ordering::Relaxed);}}
+struct WorkerGuard { state:Arc<Deployment>, returned:bool }
+impl Drop for WorkerGuard{fn drop(&mut self){if !self.returned{self.state.permits.close();}}}
 async fn predict(State(state): State<Arc<Deployment>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     if !authorized(&headers, &state.api_key) {
         return error(StatusCode::UNAUTHORIZED, "unauthorized", "Valid deployment bearer token required");
@@ -242,6 +246,8 @@ async fn predict(State(state): State<Arc<Deployment>>, headers: HeaderMap, body:
     };
 
     let recovery = state.clone();
+    let cancelled=Arc::new(AtomicBool::new(false));
+    let _request_guard=RequestGuard(cancelled.clone());
     let result = tokio::task::spawn_blocking(move || -> Response {
         let _permit = permit;
         let raw = match std::str::from_utf8(&body) {
@@ -256,6 +262,7 @@ async fn predict(State(state): State<Arc<Deployment>>, headers: HeaderMap, body:
             Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "not_ready", "Worker pool unavailable"),
         };
 
+        let mut guard=WorkerGuard{state:state.clone(),returned:false};
         let result = match (&mut runner, &state.definition) {
             (Worker::Legacy(runner), Definition::Legacy { app, labels }) => {
                 match parse_inputs(app, raw) {
@@ -269,12 +276,12 @@ async fn predict(State(state): State<Arc<Deployment>>, headers: HeaderMap, body:
                 }
             }
             (Worker::Recipe(runner), Definition::Recipe(_)) => match serde_json::from_str::<Value>(raw) {
-                Ok(input) => runner.predict(&input, rand::random()).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY),
+                Ok(input) => runner.predict_with_events(&input, rand::random(),cancelled,&mut |_,_|Ok(())).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY),
                 Err(_) => Err(StatusCode::BAD_REQUEST),
             },
             _ => Err(StatusCode::INTERNAL_SERVER_ERROR),
         };
-        if let Ok(mut pool) = state.pool.lock() { pool.push(runner); } else { state.permits.close(); }
+        if let Ok(mut pool) = state.pool.lock() { pool.push(runner);guard.returned=true; } else { state.permits.close(); }
         match result {
             Ok(mut value) => {
                 value["timing"]["request_ms"] = json!(request_start.elapsed().as_secs_f64()*1000.0);
