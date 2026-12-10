@@ -29,3 +29,5 @@ axum = { version = "0.7", features = ["multipart"] }
 tokio = { version = "1.38", features = ["rt-multi-thread", "macros"] }
 ort = { version = "2.0.0-rc.12", features = ["ndarray", "download-binaries"] }
 rhai = "1"
+serde_yaml = "0.9"
+clap_complete = "4"

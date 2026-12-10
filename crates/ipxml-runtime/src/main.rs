@@ -2,7 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use rhai::{Engine, Scope};
 use std::collections::HashMap;
 
@@ -18,6 +18,7 @@ use ipxml_engine::{ModelEntry, PipelineRunner};
 use ort::session::Session;
 use ort::value::ValueType;
 
+mod commands;
 mod product;
 
 use axum::{
@@ -68,11 +69,57 @@ enum Commands {
     Inspect {
         bundle: PathBuf,
     },
-    /// Run one prediction with numeric JSON inputs and print JSON outputs
+    /// Run predictions with JSON inputs and print JSON outputs
     Predict {
         bundle: PathBuf,
+        /// JSON input file, or `-` to read standard input
         #[arg(long)]
         input: PathBuf,
+        /// Treat the input as JSON Lines: one request per line, one result line each
+        #[arg(long)]
+        batch: bool,
+        /// Print compact single-line JSON
+        #[arg(long)]
+        compact: bool,
+        /// Write results to a new file instead of standard output
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Show a human-readable summary of a bundle (models, tensors, inputs, outputs)
+    Info {
+        bundle: PathBuf,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print an example `predict` input generated from the bundle manifest
+    Template {
+        bundle: PathBuf,
+    },
+    /// Measure inference latency and throughput
+    Bench {
+        bundle: PathBuf,
+        /// JSON input file, or `-` for standard input
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long, default_value_t = 3)]
+        warmup: usize,
+        #[arg(long, default_value_t = 20)]
+        iterations: usize,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate a starter .ipxml manifest next to an ONNX model, inferring inputs and outputs
+    Init {
+        model: PathBuf,
+        /// Application name (defaults to the model file stem)
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Print shell completions for bash, zsh, fish, powershell or elvish
+    Completions {
+        shell: clap_complete::Shell,
     },
     /// Open graphical editor for .ipxml files
     Editor {
@@ -115,12 +162,62 @@ fn main() -> anyhow::Result<()> {
             ipxml_schema::validate_app(&app).map_err(anyhow::Error::msg)?;
             println!("{}", serde_json::to_string_pretty(&app)?);
         }
-        Commands::Predict { bundle, input } => {
+        Commands::Predict { bundle, input, batch, compact, output } => {
             let (app, models, labels) = prepare_bundle(&bundle)?;
-            let values = ipxml_engine::parse_inputs(&app, &fs::read_to_string(input)?)?;
+            let text = commands::read_source(&input)?;
             let mut runner = PipelineRunner::new(models)?;
-            let outputs = runner.run(&app, &values, &labels)?;
-            println!("{}", serde_json::to_string_pretty(&ipxml_engine::json_outputs(outputs)?)?);
+            let render = |v: &serde_json::Value| -> anyhow::Result<String> {
+                Ok(if compact || batch { serde_json::to_string(v)? } else { serde_json::to_string_pretty(v)? })
+            };
+            let mut lines = Vec::new();
+            if batch {
+                for (n, line) in commands::jsonl_lines(&text)?.into_iter().enumerate() {
+                    let values = ipxml_engine::parse_inputs(&app, line).with_context(|| format!("record {}", n + 1))?;
+                    let outputs = runner.run(&app, &values, &labels).with_context(|| format!("record {}", n + 1))?;
+                    lines.push(render(&ipxml_engine::json_outputs(outputs)?)?);
+                }
+            } else {
+                let values = ipxml_engine::parse_inputs(&app, &text)?;
+                let outputs = runner.run(&app, &values, &labels)?;
+                lines.push(render(&ipxml_engine::json_outputs(outputs)?)?);
+            }
+            commands::write_output(output.as_deref(), &lines.join("\n"))?;
+        }
+        Commands::Info { bundle, json } => {
+            let (app, models, _) = prepare_bundle(&bundle)?;
+            let described = commands::describe_models(&models)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"app": app, "models": described}))?);
+            } else {
+                let size = fs::metadata(&bundle).ok().map(|m| m.len());
+                print!("{}", commands::render_info(&app, &described, size));
+            }
+        }
+        Commands::Template { bundle } => {
+            let (app, _, _) = prepare_bundle(&bundle)?;
+            println!("{}", serde_json::to_string_pretty(&commands::template_for(&app))?);
+        }
+        Commands::Bench { bundle, input, warmup, iterations, json } => {
+            let (app, models, labels) = prepare_bundle(&bundle)?;
+            let mut runner = PipelineRunner::new(models)?;
+            let result = commands::bench(&mut runner, &app, &commands::read_source(&input)?, &labels, warmup, iterations)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                let f = |k: &str| result[k].as_f64().unwrap_or(0.0);
+                println!("{} runs ({} warmup)", iterations, warmup);
+                println!("  mean {:.3} ms   min {:.3}   p50 {:.3}   p95 {:.3}   p99 {:.3}   max {:.3}",
+                    f("mean_ms"), f("min_ms"), f("p50_ms"), f("p95_ms"), f("p99_ms"), f("max_ms"));
+                println!("  throughput {:.1} runs/s", f("throughput_per_s"));
+            }
+        }
+        Commands::Init { model, name } => {
+            let (target, yaml) = commands::init_manifest(&model, name)?;
+            commands::write_output(Some(&target), yaml.trim_end())?;
+            println!("Wrote {}. Review it, then: ipxml check --ipxml {}", target.display(), target.display());
+        }
+        Commands::Completions { shell } => {
+            clap_complete::generate(shell, &mut Cli::command(), "ipxml", &mut std::io::stdout());
         }
         Commands::Run {
             bundle,
@@ -538,6 +635,9 @@ fn run_web(
             .route("/", get(index_handler))
             .route("/health", get(health_handler))
             .route("/run", post(run_handler))
+            .route("/api/info", get(api_info_handler))
+            .route("/api/template", get(api_template_handler))
+            .route("/api/predict", post(api_predict_handler))
             .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))
             .with_state(state);
         println!("Local web UI available at http://127.0.0.1:{port}");
@@ -557,6 +657,35 @@ fn allowed_local_request(headers: &HeaderMap, port: u16) -> bool {
 async fn health_handler(State(state): State<Arc<WebState>>, headers: HeaderMap) -> impl IntoResponse {
     if !allowed_local_request(&headers, state.port) { return StatusCode::FORBIDDEN.into_response(); }
     axum::Json(serde_json::json!({"status":"ready","app":state.app.name})).into_response()
+}
+
+async fn api_info_handler(State(state): State<Arc<WebState>>, headers: HeaderMap) -> impl IntoResponse {
+    if !allowed_local_request(&headers, state.port) { return StatusCode::FORBIDDEN.into_response(); }
+    axum::Json(serde_json::json!({"app": state.app})).into_response()
+}
+
+async fn api_template_handler(State(state): State<Arc<WebState>>, headers: HeaderMap) -> impl IntoResponse {
+    if !allowed_local_request(&headers, state.port) { return StatusCode::FORBIDDEN.into_response(); }
+    axum::Json(commands::template_for(&state.app)).into_response()
+}
+
+/// JSON prediction endpoint with the same body and result shapes as `ipxml predict`.
+async fn api_predict_handler(State(state): State<Arc<WebState>>, headers: HeaderMap, body: String) -> impl IntoResponse {
+    if !allowed_local_request(&headers, state.port) { return StatusCode::FORBIDDEN.into_response(); }
+    let values = match ipxml_engine::parse_inputs(&state.app, &body) {
+        Ok(values) => values,
+        Err(e) => return (StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+    };
+    let outputs = {
+        let Ok(mut runner) = state.runner.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Runtime unavailable").into_response();
+        };
+        runner.run(&state.app, &values, &state.labels)
+    };
+    match outputs.and_then(ipxml_engine::json_outputs) {
+        Ok(json) => axum::Json(json).into_response(),
+        Err(_) => (StatusCode::UNPROCESSABLE_ENTITY, axum::Json(serde_json::json!({"error": "Inference failed; check the model and inputs"}))).into_response(),
+    }
 }
 
 async fn index_handler(State(state): State<Arc<WebState>>, headers: HeaderMap) -> impl IntoResponse {

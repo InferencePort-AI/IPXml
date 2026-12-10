@@ -35,6 +35,9 @@ jobs:
           printf '{"workload":[20,4,6]}' > "$RUNNER_TEMP/second.json"
           "$bin" predict "$RUNNER_TEMP/workload.ipxmodel.import" --input "$RUNNER_TEMP/second.json" > "$RUNNER_TEMP/result.json"
           python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["estimate"] == 29.0' "$RUNNER_TEMP/result.json"
+          "$bin" info "$RUNNER_TEMP/workload.ipxmodel.import" | grep -q 'float32\[1, 3\]'
+          "$bin" template "$RUNNER_TEMP/workload.ipxmodel.import" | "$bin" predict "$RUNNER_TEMP/workload.ipxmodel.import" --input - --compact | grep -q '"estimate":17.0'
+          "$bin" bench "$RUNNER_TEMP/workload.ipxmodel.import" --input examples/workload/input.json --iterations 5 --json | python3 -c 'import json,sys; assert json.load(sys.stdin)["runs"] == 5'
           if "$bin" cc --ipxml examples/workload/app.ipxml --out "$RUNNER_TEMP/workload.ipxmodel.import"; then
             echo "Compiler overwrote existing bundle" >&2; exit 1
           fi
@@ -50,6 +53,7 @@ jobs:
           done
           curl -fsS http://127.0.0.1:7860/ | grep -q 'Support workload estimator'
           curl -fsS -F workload__0=10 -F workload__1=2 -F workload__2=3 http://127.0.0.1:7860/run | grep -q '17.0000'
+          curl -fsS -d '{"workload":[20,4,6]}' http://127.0.0.1:7860/api/predict | grep -q '29.0'
           test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Origin: https://example.invalid' -F workload__0=10 http://127.0.0.1:7860/run)" = 403
           test "$(curl -s -o /dev/null -w '%{http_code}' -F workload__999999999=1 http://127.0.0.1:7860/run)" = 400
   docs:
