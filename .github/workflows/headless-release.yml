@@ -1,0 +1,52 @@
+name: Headless CPU distribution
+on:
+  pull_request:
+    paths: ['.github/workflows/headless-release.yml','deploy/headless-release.sh','crates/**','Cargo.lock','plugins/repy/**']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish an immutable-source-versioned CPU release (main only)
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: sharktide/restructuredpython
+          ref: f1e6633fd65b1bb78a3c7e85e6c79309b336f3d6
+          path: .repy-sdk
+          persist-credentials: false
+      - name: Build portable Linux CPU package
+        run: docker run --rm -v "$PWD:/src" -w /src rust:1.94.0-bookworm bash deploy/headless-release.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ipxml-headless-linux-x86_64
+          path: dist/headless/*
+          if-no-files-found: error
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ipxml-headless-linux-x86_64
+          path: dist
+      - name: Publish commit-versioned distribution
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="headless-$GITHUB_SHA"
+          gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "Headless CPU runtime $GITHUB_SHA" --notes "Linux x86-64 Debian bookworm compatible runtime and offline REPY compiler wheelhouse." --prerelease

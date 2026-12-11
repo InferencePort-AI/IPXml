@@ -107,3 +107,13 @@ New tensor operations include sigmoid, relu, tanh, exp, log, abs, sqrt, pow, l2_
 The typed recipe format supports native tokenization, typed integer/half tensors, bounded generation, named multi-input tensor operations and explicit backend configuration. The application manifest format has a more limited operation set. A repository with a custom Python-only model or unsupported operator cannot be made compatible merely by naming it in YAML.
 
 The example Kubernetes NetworkPolicy permits ingress from pods labeled `app: ipxml-gateway` in the namespace `ipxml-gateway`. Replace both selectors with the actual gateway namespace and pod labels before applying the example. Other ingress is denied by default.
+
+## Precompiled CPU distribution
+
+The headless distribution workflow builds a Linux x86-64 Debian bookworm
+compatible archive with the native server, recipe CLI, ONNX runtime libraries
+and an offline REPY compiler wheelhouse. It smoke-tests the packaged binaries
+and compiler before publication. Release publication is an explicit main-branch
+workflow dispatch; releases are named after the source commit. Verify the
+archive digest against a trusted release record before installation. The
+archive contains no infrastructure-specific credentials or provisioning code.
