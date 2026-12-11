@@ -27,6 +27,8 @@ struct Inner {
 pub struct Metrics {
     inner: Mutex<Inner>,
     pub in_flight: AtomicI64,
+    /// SSE responses whose body is still open.
+    pub active_streams: AtomicI64,
 }
 
 /// Decrements the in-flight gauge even when the client disconnects and the
@@ -64,7 +66,7 @@ impl Metrics {
         for ((route, status), n) in &inner.requests {
             let _ = writeln!(out, "ipxml_requests_total{{route=\"{route}\",status=\"{status}\"}} {n}");
         }
-        out.push_str("# HELP ipxml_request_duration_seconds Time to response headers for inference routes. For /v1/stream this is time to first byte.\n# TYPE ipxml_request_duration_seconds histogram\n");
+        out.push_str("# HELP ipxml_request_duration_seconds Time until response headers for inference routes. For /v1/stream this excludes the streamed body.\n# TYPE ipxml_request_duration_seconds histogram\n");
         for (route, h) in &inner.durations {
             for (bound, n) in BUCKETS.iter().zip(h.buckets) {
                 let _ = writeln!(out, "ipxml_request_duration_seconds_bucket{{route=\"{route}\",le=\"{bound}\"}} {n}");
@@ -77,6 +79,7 @@ impl Metrics {
             let _ = write!(out, "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}\n");
         };
         gauge(&mut out, "ipxml_requests_in_flight", "Requests currently being handled.", self.in_flight.load(Ordering::Relaxed).to_string());
+        gauge(&mut out, "ipxml_streams_active", "Open /v1/stream response bodies.", self.active_streams.load(Ordering::Relaxed).to_string());
         gauge(&mut out, "ipxml_workers", "Configured warm inference workers.", gauges.workers.to_string());
         gauge(&mut out, "ipxml_workers_available", "Idle warm inference workers.", gauges.available_workers.to_string());
         gauge(&mut out, "ipxml_ready", "1 when the deployment accepts traffic.", u8::from(gauges.ready).to_string());
@@ -113,6 +116,7 @@ mod tests {
         assert!(text.contains("ipxml_request_duration_seconds_count{route=\"/v1/predict\"} 3\n"));
         assert!(!text.contains("duration_seconds_count{route=\"/health/live\"}"));
         assert!(text.contains("ipxml_requests_in_flight 1\n"));
+        assert!(text.contains("ipxml_streams_active 0\n"));
         assert!(text.contains("ipxml_workers_available 1\n"));
         assert!(text.contains("ipxml_ready 1\n"));
     }

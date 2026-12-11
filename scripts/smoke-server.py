@@ -62,9 +62,18 @@ assert raw_request("/metrics", auth=False)[0] == 401
 status, headers, payload = raw_request("/metrics")
 text = payload.decode()
 assert status == 200 and headers["content-type"].startswith("text/plain"), headers
-assert 'ipxml_requests_total{route="/v1/predict",status="200"}' in text, text
-assert 'ipxml_requests_total{route="/v1/predict",status="400"}' in text, text
-assert 'ipxml_request_duration_seconds_count{route="/v1/predict"}' in text, text
-assert "ipxml_ready 1" in text and "ipxml_workers_available" in text, text
+samples = {}
+for line in text.splitlines():
+    if line and not line.startswith("#"):
+        name, value = line.rsplit(" ", 1)
+        samples[name] = float(value)
+# Sent above: 7 successful predictions, 2 bad-shape 400s, one 422 and one 401.
+assert samples['ipxml_requests_total{route="/v1/predict",status="200"}'] == 7, samples
+assert samples['ipxml_requests_total{route="/v1/predict",status="400"}'] == 2, samples
+assert samples['ipxml_requests_total{route="/v1/predict",status="422"}'] == 1, samples
+assert samples['ipxml_requests_total{route="/v1/predict",status="401"}'] == 1, samples
+assert samples['ipxml_request_duration_seconds_count{route="/v1/predict"}'] == 11, samples
+assert samples['ipxml_request_duration_seconds_bucket{route="/v1/predict",le="+Inf"}'] == 11, samples
+assert samples["ipxml_ready"] == 1 and samples["ipxml_workers_available"] == samples["ipxml_workers"] == 2, samples
 assert request("/health/live", auth=False)[0] == 200
 print("Persistent deployment smoke tests passed")

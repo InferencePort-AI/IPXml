@@ -1,4 +1,4 @@
-import concurrent.futures, json, os, pathlib, subprocess, sys, threading, time, urllib.request
+import concurrent.futures, json, os, pathlib, subprocess, sys, threading, time, urllib.error, urllib.request
 root=pathlib.Path(sys.argv[1])
 cli=pathlib.Path("target/debug/ipxml-recipe").resolve()
 examples=pathlib.Path("examples/recipes").resolve()
@@ -31,6 +31,13 @@ try:
         rows=list(pool.map(call,range(4)))
     assert all(r["outputs"]["result"]["data"]==[i,i+1] for i,r in enumerate(rows)),rows
     assert max(r["batch_size"] for r in rows)>1,rows
+    # A request rejected by the batch shape check explains itself.
+    req=urllib.request.Request(base+"/v1/predict",data=json.dumps({"x":[1]}).encode(),headers={"Authorization":"Bearer "+os.environ["IPXML_API_KEY"],"Content-Type":"application/json"})
+    try:
+        urllib.request.urlopen(req,timeout=10);raise AssertionError("malformed batch request accepted")
+    except urllib.error.HTTPError as err:
+        body=json.load(err)
+        assert err.code==400 and body["error"]["code"]=="invalid_input" and body["error"]["message"],body
 finally:
     server.terminate();server.wait(timeout=10)
 print("Cached decoding, native parallel graphs, scalar fusion and real dynamic batching passed")

@@ -151,7 +151,7 @@ async fn metrics_text(State(state): State<Arc<Deployment>>, headers: HeaderMap) 
     let draining = state.draining.load(Ordering::Relaxed);
     let body = state.metrics.render(&metrics::Gauges {
         workers: state.workers,
-        available_workers: state.permits.available_permits(),
+        available_workers: if state.failed() { 0 } else { state.permits.available_permits() },
         ready: !state.failed() && !draining,
         draining,
         uptime_seconds: state.started.elapsed().as_secs_f64(),
@@ -196,9 +196,15 @@ async fn metadata(State(state): State<Arc<Deployment>>, headers: HeaderMap) -> R
     Json(metadata).into_response()
 }
 
-struct BatchJob { input:Value, reply:tokio::sync::oneshot::Sender<Result<Value,StatusCode>>, request_id:RequestId, _bytes:tokio::sync::OwnedSemaphorePermit }
+/// A failed batch job's HTTP status, plus a client-safe message for 400s.
+type JobError=(StatusCode,Option<String>);
+struct BatchJob { input:Value, reply:tokio::sync::oneshot::Sender<Result<Value,JobError>>, request_id:RequestId, _bytes:tokio::sync::OwnedSemaphorePermit }
 impl BatchJob {
-    fn fail(self,status:StatusCode,err:&anyhow::Error){log_failure(&self.request_id,status,err);let _=self.reply.send(Err(status));}
+    fn fail(self,status:StatusCode,err:&anyhow::Error){
+        log_failure(&self.request_id,status,err);
+        let message=(status==StatusCode::BAD_REQUEST).then(||format!("{err:#}"));
+        let _=self.reply.send(Err((status,message)));
+    }
 }
 // Each formed batch runs on its own warm worker, so `--workers N` with
 // batching executes up to N batches concurrently instead of one at a time.
@@ -220,6 +226,7 @@ async fn batch_loop(state:Arc<Deployment>,mut rx:tokio::sync::mpsc::Receiver<Bat
         jobs.retain(|j|!j.reply.is_closed());
         if jobs.is_empty(){continue;}
         let recovery=state.clone();let worker_state=state.clone();
+        let ids=jobs.iter().map(|j|j.request_id.0.to_string()).collect::<Vec<_>>();
         let job=tokio::task::spawn_blocking(move||{
             let _permit=permit;
             let Definition::Recipe(recipe)=&worker_state.definition else {return};
@@ -250,7 +257,7 @@ async fn batch_loop(state:Arc<Deployment>,mut rx:tokio::sync::mpsc::Receiver<Bat
         });
         tokio::spawn(async move{
             if job.await.is_err(){
-                log("error","worker_panicked",json!({"mode":"batch"}));
+                log("error","worker_panicked",json!({"mode":"batch","request_ids":ids}));
                 recovery.permits.close();
             }
         });
@@ -335,12 +342,16 @@ async fn predict(State(state): State<Arc<Deployment>>, Extension(request_id): Ex
     let batch=state.batch.lock().ok().and_then(|b|b.clone());
     if let Some(batch)=batch {
         let Ok(bytes)=state.batch_bytes.clone().try_acquire_many_owned(body.len().max(1) as u32) else {return error(StatusCode::SERVICE_UNAVAILABLE,"capacity_exhausted","Batch byte budget full");};
-        let input=match serde_json::from_slice::<Value>(&body){Ok(v)=>v,Err(_)=>return error(StatusCode::BAD_REQUEST,"invalid_input","Expected JSON")};
+        let input=match serde_json::from_slice::<Value>(&body){Ok(v)=>v,Err(e)=>{
+            log_failure(&request_id,StatusCode::BAD_REQUEST,&e.into());
+            return error(StatusCode::BAD_REQUEST,"invalid_input","Expected JSON");
+        }};
         let (reply,rx)=tokio::sync::oneshot::channel();
         if batch.try_send(BatchJob{input,reply,request_id:request_id.clone(),_bytes:bytes}).is_err(){return error(StatusCode::SERVICE_UNAVAILABLE,"capacity_exhausted","Batch queue full");}
         return match rx.await {
             Ok(Ok(mut value))=>{value["timing"]["request_ms"]=json!(request_start.elapsed().as_secs_f64()*1000.0);Json(value).into_response()},
-            Ok(Err(code))=>error(code,"prediction_failed","Batch prediction failed"),
+            Ok(Err((code,Some(message))))=>error(code,"invalid_input",&message),
+            Ok(Err((code,None)))=>error(code,"prediction_failed","Batch prediction failed"),
             Err(_)=>error(StatusCode::SERVICE_UNAVAILABLE,"not_ready","Batch worker unavailable"),
         };
     }
@@ -354,13 +365,14 @@ async fn predict(State(state): State<Arc<Deployment>>, Extension(request_id): Ex
     };
 
     let recovery = state.clone();
+    let panic_id = request_id.clone();
     let cancelled=Arc::new(AtomicBool::new(false));
     let _request_guard=RequestGuard(cancelled.clone());
     let result = tokio::task::spawn_blocking(move || -> Response {
         let _permit = permit;
         let raw = match std::str::from_utf8(&body) {
             Ok(raw) => raw,
-            Err(_) => return error(StatusCode::BAD_REQUEST, "invalid_input", "Request must be UTF-8 JSON"),
+            Err(e) => return { log_failure(&request_id, StatusCode::BAD_REQUEST, &e.into()); error(StatusCode::BAD_REQUEST, "invalid_input", "Request must be UTF-8 JSON") },
         };
         let mut runner = match state.pool.lock() {
             Ok(mut pool) => match pool.pop() {
@@ -411,7 +423,7 @@ async fn predict(State(state): State<Arc<Deployment>>, Extension(request_id): Ex
     match result {
         Ok(response) => response,
         Err(_) => {
-            log("error", "worker_panicked", json!({"mode": "predict"}));
+            log("error", "worker_panicked", json!({"mode": "predict", "request_id": &*panic_id.0}));
             recovery.permits.close();
             error(StatusCode::INTERNAL_SERVER_ERROR, "worker_failed", "Worker failed")
         }
@@ -419,12 +431,18 @@ async fn predict(State(state): State<Arc<Deployment>>, Extension(request_id): Ex
 }
 
 // Dropping the HTTP response cancels request-local graph execution.
+// The receiver lives as long as the SSE body, so it also tracks active streams
+// (the request middleware only sees the time until response headers).
 struct StreamReceiver {
     rx: tokio::sync::mpsc::Receiver<Event>,
     cancelled: Arc<AtomicBool>,
+    state: Arc<Deployment>,
 }
 impl Drop for StreamReceiver {
-    fn drop(&mut self) { self.cancelled.store(true,Ordering::Relaxed); }
+    fn drop(&mut self) {
+        self.cancelled.store(true,Ordering::Relaxed);
+        self.state.metrics.active_streams.fetch_sub(1,Ordering::Relaxed);
+    }
 }
 
 async fn stream_recipe(State(state): State<Arc<Deployment>>, Extension(request_id): Extension<RequestId>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
@@ -433,7 +451,10 @@ async fn stream_recipe(State(state): State<Arc<Deployment>>, Extension(request_i
     if !matches!(&state.definition,Definition::Recipe(_)) { return error(StatusCode::BAD_REQUEST,"unsupported","Streaming requires a typed recipe"); }
     let input: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
-        Err(_) => return error(StatusCode::BAD_REQUEST,"invalid_input","Expected UTF-8 JSON"),
+        Err(e) => {
+            log_failure(&request_id, StatusCode::BAD_REQUEST, &e.into());
+            return error(StatusCode::BAD_REQUEST,"invalid_input","Expected UTF-8 JSON");
+        }
     };
     let permit = match state.permits.clone().try_acquire_owned() {
         Ok(v) => v,
@@ -441,8 +462,10 @@ async fn stream_recipe(State(state): State<Arc<Deployment>>, Extension(request_i
     };
     let (tx,rx) = tokio::sync::mpsc::channel::<Event>(32);
     let cancelled = Arc::new(AtomicBool::new(false));
-    let receiver = StreamReceiver { rx, cancelled:cancelled.clone() };
+    state.metrics.active_streams.fetch_add(1,Ordering::Relaxed);
+    let receiver = StreamReceiver { rx, cancelled:cancelled.clone(), state:state.clone() };
     let recovery = state.clone();
+    let panic_id = request_id.clone();
     // Supervise the blocking job so a panicked worker cannot silently consume capacity.
     let job = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -477,7 +500,7 @@ async fn stream_recipe(State(state): State<Arc<Deployment>>, Extension(request_i
     });
     tokio::spawn(async move {
         if job.await.is_err() {
-            log("error", "worker_panicked", json!({"mode": "stream"}));
+            log("error", "worker_panicked", json!({"mode": "stream", "request_id": &*panic_id.0}));
             recovery.permits.close();
         }
     });
@@ -583,7 +606,6 @@ async fn main() -> Result<()> {
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
     let addr = listener.local_addr()?;
-    eprintln!("IPXml deployment ready on {} in {:.1} ms", addr, started.elapsed().as_secs_f64() * 1000.0);
     log("info", "ready", json!({"bind": addr.to_string(), "workers": args.workers, "threads": args.threads, "startup_ms": started.elapsed().as_secs_f64() * 1000.0}));
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal(state.clone(), Duration::from_millis(args.shutdown_delay_ms)))
