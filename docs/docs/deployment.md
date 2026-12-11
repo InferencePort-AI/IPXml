@@ -110,7 +110,7 @@ The example Kubernetes NetworkPolicy permits ingress from pods labeled `app: ipx
 
 ## Precompiled CPU distribution
 
-The headless distribution workflow builds a Linux x86-64 Debian bookworm
+The headless distribution workflow builds a Linux x86-64 Debian trixie
 compatible archive with the native server, recipe CLI, ONNX runtime libraries
 and an offline REPY compiler wheelhouse. It smoke-tests the packaged binaries
 and compiler before publication. Release publication is an explicit main-branch

@@ -25,7 +25,7 @@ jobs:
           path: .repy-sdk
           persist-credentials: false
       - name: Build portable Linux CPU package
-        run: docker run --rm -v "$PWD:/src" -w /src rust:1.94.0-bookworm bash deploy/headless-release.sh
+        run: docker run --rm -v "$PWD:/src" -w /src rust:1.94.0-trixie bash deploy/headless-release.sh
       - uses: actions/upload-artifact@v4
         with:
           name: ipxml-headless-linux-x86_64
@@ -49,4 +49,4 @@ jobs:
         run: |
           set -euo pipefail
           tag="headless-$GITHUB_SHA"
-          gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "Headless CPU runtime $GITHUB_SHA" --notes "Linux x86-64 Debian bookworm compatible runtime and offline REPY compiler wheelhouse." --prerelease
+          gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "Headless CPU runtime $GITHUB_SHA" --notes "Linux x86-64 Debian trixie compatible runtime and offline REPY compiler wheelhouse." --prerelease
