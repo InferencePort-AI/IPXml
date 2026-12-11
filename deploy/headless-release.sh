@@ -11,7 +11,7 @@ find -L target/release -maxdepth 3 -type f -name 'libonnxruntime*.so*' -exec cp 
 python3 -m venv "$root/venv"
 "$root/venv/bin/pip" wheel --wheel-dir "$root/wheels" ./.repy-sdk ./plugins/repy
 "$root/venv/bin/pip" install --no-index --find-links "$root/wheels" ipxml-repy
-"$root/venv/bin/repy" examples/recipes/minilm.repy --plugin ipxml --target ipxml -o "$root/example.yaml"
+"$root/venv/bin/repy" examples/recipes/minilm.repy --plugin ipxml --target ipxml -o "$root/example.recipe.yaml"
 export LD_LIBRARY_PATH="$root/lib"
 "$root/bin/ipxml-serve" --help
 "$root/bin/ipxml-recipe" --help

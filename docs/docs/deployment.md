@@ -113,7 +113,7 @@ The example Kubernetes NetworkPolicy permits ingress from pods labeled `app: ipx
 The headless distribution workflow builds a Linux x86-64 Debian trixie
 compatible archive with the native server, recipe CLI, ONNX runtime libraries
 and an offline REPY compiler wheelhouse. It smoke-tests the packaged binaries
-and compiler before publication. Release publication is an explicit main-branch
-workflow dispatch; releases are named after the source commit. Verify the
+and compiler before publication. Release publication runs on main when the packaging workflow changes,
+or through an explicit main-branch workflow dispatch; releases are named after the source commit. Verify the
 archive digest against a trusted release record before installation. The
 archive contains no infrastructure-specific credentials or provisioning code.

@@ -2,6 +2,9 @@ name: Headless CPU distribution
 on:
   pull_request:
     paths: ['.github/workflows/headless-release.yml','deploy/headless-release.sh','crates/**','Cargo.lock','plugins/repy/**']
+  push:
+    branches: [main]
+    paths: ['.github/workflows/headless-release.yml','deploy/headless-release.sh']
   workflow_dispatch:
     inputs:
       publish:
@@ -32,7 +35,7 @@ jobs:
           path: dist/headless/*
           if-no-files-found: error
   publish:
-    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish))
     needs: package
     runs-on: ubuntu-latest
     permissions:
