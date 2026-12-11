@@ -14,7 +14,7 @@ python3 -m venv "$root/venv"
 "$root/venv/bin/pip" install --no-index --find-links "$root/wheels" ipxml-repy
 "$root/venv/bin/repy" examples/recipes/minilm.repy --plugin ipxml --target ipxml -o "$root/example.recipe.yaml"
 test -s "$root/example.recipe.yaml"
-python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]); assert "recipe_version:" in p.read_text() and "pipeline:" in p.read_text()' "$root/example.recipe.yaml"
+python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); assert r["recipe_version"] == 1 and isinstance(r["pipeline"],list) and r["pipeline"]' "$root/example.recipe.yaml"
 # Resolve bundled libraries relative to the installed executable, not Cargo.
 for name in ipxml-serve ipxml-recipe; do
   mv "$root/bin/$name" "$root/bin/$name.native"
