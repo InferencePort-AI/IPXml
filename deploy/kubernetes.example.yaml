@@ -13,6 +13,8 @@ spec:
       labels: {app: ipxml-example}
     spec:
       automountServiceAccountToken: false
+      # Must exceed --shutdown-delay-ms plus the longest expected request.
+      terminationGracePeriodSeconds: 60
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -22,7 +24,9 @@ spec:
         - name: runtime
           # Replace with your independently verified image digest.
           image: example.invalid/ipxml:preview
-          args: ["--recipe","/models/recipe.yaml","--artifact-root","/models","--bind","0.0.0.0:8080","--threads","2"]
+          # --shutdown-delay-ms keeps serving while readiness reports 503 so the
+          # endpoint is removed before the listener closes on SIGTERM.
+          args: ["--recipe","/models/recipe.yaml","--artifact-root","/models","--bind","0.0.0.0:8080","--threads","2","--shutdown-delay-ms","5000"]
           ports: [{name: http, containerPort: 8080}]
           env:
             - name: IPXML_API_KEY
@@ -41,8 +45,13 @@ spec:
             failureThreshold: 120
           readinessProbe:
             httpGet: {path: /health/ready, port: http}
+            periodSeconds: 2
+            failureThreshold: 1
+          # Liveness fails only when the worker pool is unrecoverable.
           livenessProbe:
             httpGet: {path: /health/live, port: http}
+            periodSeconds: 10
+            failureThreshold: 3
           volumeMounts:
             - {name: models, mountPath: /models, readOnly: true}
             - {name: tmp, mountPath: /tmp}

@@ -41,4 +41,4 @@ sha2 = "0.10"
 ureq = { version = "3.3", default-features = false, features = ["native-tls"] }
 axum = { version = "0.7", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
-tokio = { version = "1.38", features = ["rt-multi-thread", "macros", "sync", "time"], optional = true }
+tokio = { version = "1.38", features = ["rt-multi-thread", "macros", "sync", "time", "signal"], optional = true }
