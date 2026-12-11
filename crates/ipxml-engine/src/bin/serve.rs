@@ -1,7 +1,9 @@
 //! One deployment per process; the platform owns routing and replica lifecycle.
-use std::{collections::HashMap, net::SocketAddr, path::PathBuf, sync::{Arc, Mutex}, time::Instant};
+#[path = "serve/metrics.rs"]
+mod metrics;
+use std::{collections::HashMap, net::SocketAddr, path::PathBuf, sync::{Arc, Mutex}, time::{Duration, Instant}};
 use anyhow::{Context, Result, bail};
-use axum::{Router, extract::{DefaultBodyLimit, State}, http::{HeaderMap, StatusCode}, response::{IntoResponse, Response}, routing::{get, post}, Json};
+use axum::{Router, Extension, extract::{DefaultBodyLimit, Request, State}, http::{HeaderMap, HeaderValue, StatusCode, header}, middleware::{self, Next}, response::{IntoResponse, Response}, routing::{get, post}, Json};
 use clap::Parser;
 use ipxml_engine::{PipelineRunner, load_bundle, load_project, parse_inputs, json_outputs};
 use ipxml_schema::IpxmlApp;
@@ -50,6 +52,13 @@ struct Args {
     continuous_batch_size: usize,
     #[arg(long, default_value_t=256*1024*1024)]
     continuous_state_bytes: usize,
+    /// After SIGTERM/SIGINT, keep serving (while readiness reports 503) for this
+    /// long so the orchestrator can stop routing, then drain in-flight requests.
+    #[arg(long, default_value_t = 0)]
+    shutdown_delay_ms: u64,
+    /// Write one JSON line per request to stderr. Failures are always logged.
+    #[arg(long)]
+    access_log: bool,
 }
 
 enum Worker { Legacy(PipelineRunner), Recipe(RecipeRunner) }
@@ -67,6 +76,43 @@ struct Deployment {
     batch_bytes: Arc<Semaphore>,
     continuous: bool,
     artifact_fingerprint: Option<String>,
+    draining: AtomicBool,
+    access_log: bool,
+    metrics: metrics::Metrics,
+}
+
+impl Deployment {
+    /// A closed permit semaphore means a worker panicked or the pool was lost:
+    /// the process cannot recover and must be restarted by its supervisor.
+    fn failed(&self) -> bool { self.permits.is_closed() }
+}
+
+/// Correlates a response, its `x-request-id` header and server-side log lines.
+#[derive(Clone)]
+struct RequestId(Arc<str>);
+
+/// Reuse a caller-supplied id from a gateway when it is short and safe to log,
+/// otherwise mint a random one.
+fn request_id(headers: &HeaderMap) -> RequestId {
+    let supplied = headers.get("x-request-id").and_then(|v| v.to_str().ok())
+        .filter(|v| (1..=128).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b)));
+    RequestId(match supplied {
+        Some(id) => id.into(),
+        None => format!("{:032x}", rand::random::<u128>()).into(),
+    })
+}
+
+/// Structured stderr logging: one JSON object per line.
+fn log(level: &str, event: &str, fields: Value) {
+    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default();
+    let mut line = json!({"ts": ts, "level": level, "event": event});
+    if let (Some(line), Value::Object(fields)) = (line.as_object_mut(), fields) { line.extend(fields); }
+    eprintln!("{line}");
+}
+
+fn log_failure(id: &RequestId, status: StatusCode, err: &anyhow::Error) {
+    let level = if status.is_server_error() { "error" } else { "warn" };
+    log(level, "prediction_failed", json!({"request_id": &*id.0, "status": status.as_u16(), "error": format!("{err:#}")}));
 }
 
 fn error(status: StatusCode, code: &str, message: &str) -> Response {
@@ -79,15 +125,57 @@ fn authorized(headers: &HeaderMap, key: &str) -> bool {
     provided.bytes().zip(key.bytes()).fold(0u8, |acc, (a,b)| acc | (a ^ b)) == 0
 }
 
-async fn live() -> Json<Value> {
-    Json(json!({"status":"alive"}))
+// Liveness fails once the worker pool is unrecoverable so the orchestrator
+// restarts the process instead of leaving a permanently unready replica.
+async fn live(State(state): State<Arc<Deployment>>) -> Response {
+    if state.failed() {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "worker_pool_failed", "Deployment requires restart");
+    }
+    Json(json!({"status":"alive"})).into_response()
 }
 
 async fn ready(State(state): State<Arc<Deployment>>) -> Response {
-    if state.permits.is_closed() {
+    if state.failed() {
         return error(StatusCode::SERVICE_UNAVAILABLE, "not_ready", "Deployment requires restart");
     }
+    if state.draining.load(Ordering::Relaxed) {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "draining", "Deployment is shutting down");
+    }
     Json(json!({"status":"ready"})).into_response()
+}
+
+async fn metrics_text(State(state): State<Arc<Deployment>>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state.api_key) {
+        return error(StatusCode::UNAUTHORIZED, "unauthorized", "Valid deployment bearer token required");
+    }
+    let draining = state.draining.load(Ordering::Relaxed);
+    let body = state.metrics.render(&metrics::Gauges {
+        workers: state.workers,
+        available_workers: if state.failed() { 0 } else { state.permits.available_permits() },
+        ready: !state.failed() && !draining,
+        draining,
+        uptime_seconds: state.started.elapsed().as_secs_f64(),
+    });
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], body).into_response()
+}
+
+/// Assigns request ids, records metrics and writes the optional access log.
+async fn observe(State(state): State<Arc<Deployment>>, mut req: Request, next: Next) -> Response {
+    let id = request_id(req.headers());
+    let route = metrics::route_label(req.uri().path());
+    let method = req.method().clone();
+    req.extensions_mut().insert(id.clone());
+    let _in_flight = metrics::InFlight::new(&state.metrics);
+    let started = Instant::now();
+    let mut response = next.run(req).await;
+    let elapsed = started.elapsed();
+    let status = response.status();
+    state.metrics.observe(route, status.as_u16(), elapsed);
+    if state.access_log {
+        log("info", "request", json!({"request_id": &*id.0, "method": method.as_str(), "route": route, "status": status.as_u16(), "ms": elapsed.as_secs_f64() * 1000.0}));
+    }
+    if let Ok(value) = HeaderValue::from_str(&id.0) { response.headers_mut().insert("x-request-id", value); }
+    response
 }
 
 async fn metadata(State(state): State<Arc<Deployment>>, headers: HeaderMap) -> Response {
@@ -108,9 +196,25 @@ async fn metadata(State(state): State<Arc<Deployment>>, headers: HeaderMap) -> R
     Json(metadata).into_response()
 }
 
-struct BatchJob { input:Value, reply:tokio::sync::oneshot::Sender<Result<Value,StatusCode>>, _bytes:tokio::sync::OwnedSemaphorePermit }
+/// A failed batch job's HTTP status, plus a client-safe message for 400s.
+type JobError=(StatusCode,Option<String>);
+struct BatchJob { input:Value, reply:tokio::sync::oneshot::Sender<Result<Value,JobError>>, request_id:RequestId, _bytes:tokio::sync::OwnedSemaphorePermit }
+impl BatchJob {
+    fn fail(self,status:StatusCode,err:&anyhow::Error){
+        log_failure(&self.request_id,status,err);
+        let message=(status==StatusCode::BAD_REQUEST).then(||format!("{err:#}"));
+        let _=self.reply.send(Err((status,message)));
+    }
+}
+// Each formed batch runs on its own warm worker, so `--workers N` with
+// batching executes up to N batches concurrently instead of one at a time.
+// The next batch keeps filling while every worker is busy.
 async fn batch_loop(state:Arc<Deployment>,mut rx:tokio::sync::mpsc::Receiver<BatchJob>,size:usize,wait_ms:u64) {
     while let Some(first)=rx.recv().await {
+        let permit=match state.permits.clone().acquire_owned().await{
+            Ok(p)=>p,
+            Err(_)=>{first.fail(StatusCode::SERVICE_UNAVAILABLE,&anyhow::anyhow!("Worker pool failed"));continue;}
+        };
         let mut jobs=vec![first];
         let deadline=tokio::time::Instant::now()+std::time::Duration::from_millis(wait_ms);
         while jobs.len()<size {
@@ -121,21 +225,19 @@ async fn batch_loop(state:Arc<Deployment>,mut rx:tokio::sync::mpsc::Receiver<Bat
         }
         jobs.retain(|j|!j.reply.is_closed());
         if jobs.is_empty(){continue;}
-        let permit=match state.permits.clone().try_acquire_owned(){
-            Ok(p)=>p,
-            Err(_)=>{for job in jobs{let _=job.reply.send(Err(StatusCode::SERVICE_UNAVAILABLE));}continue;}
-        };
         let recovery=state.clone();let worker_state=state.clone();
-        let result=tokio::task::spawn_blocking(move||{
+        let ids=jobs.iter().map(|j|j.request_id.0.to_string()).collect::<Vec<_>>();
+        let job=tokio::task::spawn_blocking(move||{
             let _permit=permit;
             let Definition::Recipe(recipe)=&worker_state.definition else {return};
             // Validate each example separately so malformed requests do not poison
             // the entire group; full dtype validation is still performed by runner.
             let mut valid=Vec::new();
             for job in jobs {
-                if ipxml_engine::batch::merge(recipe,std::slice::from_ref(&job.input)).is_err(){
-                    let _=job.reply.send(Err(StatusCode::BAD_REQUEST));
-                }else{valid.push(job);}
+                match ipxml_engine::batch::merge(recipe,std::slice::from_ref(&job.input)){
+                    Err(err)=>job.fail(StatusCode::BAD_REQUEST,&err),
+                    Ok(_)=>valid.push(job),
+                }
             }
             if valid.is_empty(){return;}
             let inputs=valid.iter().map(|j|j.input.clone()).collect::<Vec<_>>();
@@ -150,10 +252,15 @@ async fn batch_loop(state:Arc<Deployment>,mut rx:tokio::sync::mpsc::Receiver<Bat
             if let Ok(mut pool)=worker_state.pool.lock(){pool.push(worker)}else{worker_state.permits.close();}
             match out{
                 Ok(rows)=>{for (job,row) in valid.into_iter().zip(rows){let _=job.reply.send(Ok(row));}}
-                Err(_)=>{for job in valid{let _=job.reply.send(Err(StatusCode::UNPROCESSABLE_ENTITY));}}
+                Err(err)=>{for job in valid{job.fail(StatusCode::UNPROCESSABLE_ENTITY,&err);}}
             }
-        }).await;
-        if result.is_err(){recovery.permits.close();}
+        });
+        tokio::spawn(async move{
+            if job.await.is_err(){
+                log("error","worker_panicked",json!({"mode":"batch","request_ids":ids}));
+                recovery.permits.close();
+            }
+        });
     }
 }
 
@@ -171,9 +278,9 @@ fn continuous_loop(mut decoder:ipxml_engine::recipe::continuous::Decoder,
             Ok(seq)=>{
                 let total=active.iter().try_fold(seq.bytes()?,|a,s|a.checked_add(s.seq.bytes()?).context("Active cache overflow"));
                 if total.is_ok_and(|bytes|bytes<=limit){active.push(Active{seq,job});}
-                else{let _=job.reply.send(Err(StatusCode::SERVICE_UNAVAILABLE));}
+                else{job.fail(StatusCode::SERVICE_UNAVAILABLE,&anyhow::anyhow!("Continuous cache budget full"));}
             }
-            Err(_)=>{let _=job.reply.send(Err(StatusCode::BAD_REQUEST));}
+            Err(err)=>job.fail(StatusCode::BAD_REQUEST,&err),
         }
         Ok::<(),anyhow::Error>(())
     };
@@ -182,7 +289,7 @@ fn continuous_loop(mut decoder:ipxml_engine::recipe::continuous::Decoder,
         let mut retained=Vec::new();
         for a in active.drain(..){
             if a.job.reply.is_closed(){continue;}
-            if a.seq.expired(){let _=a.job.reply.send(Err(StatusCode::GATEWAY_TIMEOUT));}
+            if a.seq.expired(){a.job.fail(StatusCode::GATEWAY_TIMEOUT,&anyhow::anyhow!("Sequence deadline exceeded"));}
             else{retained.push(a);}
         }
         active=retained;
@@ -202,19 +309,22 @@ fn continuous_loop(mut decoder:ipxml_engine::recipe::continuous::Decoder,
         }
         active=rest;
         let result=decoder.step(&mut group.iter_mut().map(|a|&mut a.seq).collect::<Vec<_>>());
-        if result.is_err(){
-            for a in group{let _=a.job.reply.send(Err(StatusCode::UNPROCESSABLE_ENTITY));}
+        if let Err(err)=result{
+            for a in group{a.job.fail(StatusCode::UNPROCESSABLE_ENTITY,&err);}
             continue;
         }
         let bytes=active.iter().chain(group.iter()).try_fold(0usize,|a,s|a.checked_add(s.seq.bytes()?).context("Active cache overflow"));
         if !bytes.is_ok_and(|b|b<=limit){
-            for a in group{let _=a.job.reply.send(Err(StatusCode::SERVICE_UNAVAILABLE));}
+            for a in group{a.job.fail(StatusCode::SERVICE_UNAVAILABLE,&anyhow::anyhow!("Continuous cache budget exceeded"));}
             continue;
         }
         for a in group{
             if a.job.reply.is_closed(){continue;}
             if a.seq.finished(){
-                let _=a.job.reply.send(decoder.finish(a.seq).map_err(|_|StatusCode::INTERNAL_SERVER_ERROR));
+                match decoder.finish(a.seq){
+                    Ok(value)=>{let _=a.job.reply.send(Ok(value));}
+                    Err(err)=>a.job.fail(StatusCode::INTERNAL_SERVER_ERROR,&err),
+                }
             }else{active.push(a);}
         }
     }
@@ -224,7 +334,7 @@ struct RequestGuard(Arc<AtomicBool>);
 impl Drop for RequestGuard{fn drop(&mut self){self.0.store(true,Ordering::Relaxed);}}
 struct WorkerGuard { state:Arc<Deployment>, returned:bool }
 impl Drop for WorkerGuard{fn drop(&mut self){if !self.returned{self.state.permits.close();}}}
-async fn predict(State(state): State<Arc<Deployment>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+async fn predict(State(state): State<Arc<Deployment>>, Extension(request_id): Extension<RequestId>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     if !authorized(&headers, &state.api_key) {
         return error(StatusCode::UNAUTHORIZED, "unauthorized", "Valid deployment bearer token required");
     }
@@ -232,12 +342,16 @@ async fn predict(State(state): State<Arc<Deployment>>, headers: HeaderMap, body:
     let batch=state.batch.lock().ok().and_then(|b|b.clone());
     if let Some(batch)=batch {
         let Ok(bytes)=state.batch_bytes.clone().try_acquire_many_owned(body.len().max(1) as u32) else {return error(StatusCode::SERVICE_UNAVAILABLE,"capacity_exhausted","Batch byte budget full");};
-        let input=match serde_json::from_slice::<Value>(&body){Ok(v)=>v,Err(_)=>return error(StatusCode::BAD_REQUEST,"invalid_input","Expected JSON")};
+        let input=match serde_json::from_slice::<Value>(&body){Ok(v)=>v,Err(e)=>{
+            log_failure(&request_id,StatusCode::BAD_REQUEST,&e.into());
+            return error(StatusCode::BAD_REQUEST,"invalid_input","Expected JSON");
+        }};
         let (reply,rx)=tokio::sync::oneshot::channel();
-        if batch.try_send(BatchJob{input,reply,_bytes:bytes}).is_err(){return error(StatusCode::SERVICE_UNAVAILABLE,"capacity_exhausted","Batch queue full");}
+        if batch.try_send(BatchJob{input,reply,request_id:request_id.clone(),_bytes:bytes}).is_err(){return error(StatusCode::SERVICE_UNAVAILABLE,"capacity_exhausted","Batch queue full");}
         return match rx.await {
             Ok(Ok(mut value))=>{value["timing"]["request_ms"]=json!(request_start.elapsed().as_secs_f64()*1000.0);Json(value).into_response()},
-            Ok(Err(code))=>error(code,"prediction_failed","Batch prediction failed"),
+            Ok(Err((code,Some(message))))=>error(code,"invalid_input",&message),
+            Ok(Err((code,None)))=>error(code,"prediction_failed","Batch prediction failed"),
             Err(_)=>error(StatusCode::SERVICE_UNAVAILABLE,"not_ready","Batch worker unavailable"),
         };
     }
@@ -251,13 +365,14 @@ async fn predict(State(state): State<Arc<Deployment>>, headers: HeaderMap, body:
     };
 
     let recovery = state.clone();
+    let panic_id = request_id.clone();
     let cancelled=Arc::new(AtomicBool::new(false));
     let _request_guard=RequestGuard(cancelled.clone());
     let result = tokio::task::spawn_blocking(move || -> Response {
         let _permit = permit;
         let raw = match std::str::from_utf8(&body) {
             Ok(raw) => raw,
-            Err(_) => return error(StatusCode::BAD_REQUEST, "invalid_input", "Request must be UTF-8 JSON"),
+            Err(e) => return { log_failure(&request_id, StatusCode::BAD_REQUEST, &e.into()); error(StatusCode::BAD_REQUEST, "invalid_input", "Request must be UTF-8 JSON") },
         };
         let mut runner = match state.pool.lock() {
             Ok(mut pool) => match pool.pop() {
@@ -274,17 +389,17 @@ async fn predict(State(state): State<Arc<Deployment>>, headers: HeaderMap, body:
                     Ok(inputs) => match runner.run_profiled(app, &inputs, labels) {
                         Ok(report) => json_outputs(report.outputs).map(|outputs| json!({"outputs": outputs, "timing": {
                             "total_ms":report.total_ms,"postprocess_ms":report.postprocess_ms,"stages":report.stages
-                        }})).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR),
-                        Err(_) => Err(StatusCode::UNPROCESSABLE_ENTITY),
+                        }})).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e)),
+                        Err(e) => Err((StatusCode::UNPROCESSABLE_ENTITY, e)),
                     },
-                    Err(_) => Err(StatusCode::BAD_REQUEST),
+                    Err(e) => Err((StatusCode::BAD_REQUEST, e)),
                 }
             }
             (Worker::Recipe(runner), Definition::Recipe(_)) => match serde_json::from_str::<Value>(raw) {
-                Ok(input) => runner.predict_with_events(&input, rand::random(),cancelled,&mut |_,_|Ok(())).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY),
-                Err(_) => Err(StatusCode::BAD_REQUEST),
+                Ok(input) => runner.predict_with_events(&input, rand::random(),cancelled,&mut |_,_|Ok(())).map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e)),
+                Err(e) => Err((StatusCode::BAD_REQUEST, e.into())),
             },
-            _ => Err(StatusCode::INTERNAL_SERVER_ERROR),
+            _ => Err((StatusCode::INTERNAL_SERVER_ERROR, anyhow::anyhow!("Worker and definition types differ"))),
         };
         if let Ok(mut pool) = state.pool.lock() { pool.push(runner);guard.returned=true; } else { state.permits.close(); }
         match result {
@@ -292,13 +407,23 @@ async fn predict(State(state): State<Arc<Deployment>>, headers: HeaderMap, body:
                 value["timing"]["request_ms"] = json!(request_start.elapsed().as_secs_f64()*1000.0);
                 Json(value).into_response()
             }
-            Err(code) => error(code, "prediction_failed", "Input validation or inference failed"),
+            Err((code, err)) => {
+                log_failure(&request_id, code, &err);
+                // Request-shape errors are safe and useful to return to the caller;
+                // inference errors can name graph internals and stay server-side.
+                if code == StatusCode::BAD_REQUEST {
+                    error(code, "invalid_input", &format!("{err:#}"))
+                } else {
+                    error(code, "prediction_failed", "Input validation or inference failed")
+                }
+            }
         }
     }).await;
 
     match result {
         Ok(response) => response,
         Err(_) => {
+            log("error", "worker_panicked", json!({"mode": "predict", "request_id": &*panic_id.0}));
             recovery.permits.close();
             error(StatusCode::INTERNAL_SERVER_ERROR, "worker_failed", "Worker failed")
         }
@@ -306,21 +431,30 @@ async fn predict(State(state): State<Arc<Deployment>>, headers: HeaderMap, body:
 }
 
 // Dropping the HTTP response cancels request-local graph execution.
+// The receiver lives as long as the SSE body, so it also tracks active streams
+// (the request middleware only sees the time until response headers).
 struct StreamReceiver {
     rx: tokio::sync::mpsc::Receiver<Event>,
     cancelled: Arc<AtomicBool>,
+    state: Arc<Deployment>,
 }
 impl Drop for StreamReceiver {
-    fn drop(&mut self) { self.cancelled.store(true,Ordering::Relaxed); }
+    fn drop(&mut self) {
+        self.cancelled.store(true,Ordering::Relaxed);
+        self.state.metrics.active_streams.fetch_sub(1,Ordering::Relaxed);
+    }
 }
 
-async fn stream_recipe(State(state): State<Arc<Deployment>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+async fn stream_recipe(State(state): State<Arc<Deployment>>, Extension(request_id): Extension<RequestId>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     if !authorized(&headers,&state.api_key) { return error(StatusCode::UNAUTHORIZED,"unauthorized","Valid deployment bearer token required"); }
     if state.continuous {return error(StatusCode::BAD_REQUEST,"unsupported","Continuous decoder mode returns final outputs only");}
     if !matches!(&state.definition,Definition::Recipe(_)) { return error(StatusCode::BAD_REQUEST,"unsupported","Streaming requires a typed recipe"); }
     let input: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
-        Err(_) => return error(StatusCode::BAD_REQUEST,"invalid_input","Expected UTF-8 JSON"),
+        Err(e) => {
+            log_failure(&request_id, StatusCode::BAD_REQUEST, &e.into());
+            return error(StatusCode::BAD_REQUEST,"invalid_input","Expected UTF-8 JSON");
+        }
     };
     let permit = match state.permits.clone().try_acquire_owned() {
         Ok(v) => v,
@@ -328,8 +462,10 @@ async fn stream_recipe(State(state): State<Arc<Deployment>>, headers: HeaderMap,
     };
     let (tx,rx) = tokio::sync::mpsc::channel::<Event>(32);
     let cancelled = Arc::new(AtomicBool::new(false));
-    let receiver = StreamReceiver { rx, cancelled:cancelled.clone() };
+    state.metrics.active_streams.fetch_add(1,Ordering::Relaxed);
+    let receiver = StreamReceiver { rx, cancelled:cancelled.clone(), state:state.clone() };
     let recovery = state.clone();
+    let panic_id = request_id.clone();
     // Supervise the blocking job so a panicked worker cannot silently consume capacity.
     let job = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -349,13 +485,24 @@ async fn stream_recipe(State(state): State<Arc<Deployment>>, headers: HeaderMap,
         if let Ok(mut pool) = state.pool.lock() { pool.push(worker); } else { state.permits.close(); }
         let event = match result {
             Ok(value) => Event::default().event("done").data(value.to_string()),
-            Err(_) => Event::default().event("error").data("{\"error\":\"prediction_failed\"}"),
+            Err(err) => {
+                // A client disconnect is expected; anything else is a real failure.
+                if cancelled.load(Ordering::Relaxed) || tx.is_closed() {
+                    log("info", "stream_cancelled", json!({"request_id": &*request_id.0}));
+                } else {
+                    log_failure(&request_id, StatusCode::UNPROCESSABLE_ENTITY, &err);
+                }
+                Event::default().event("error").data("{\"error\":\"prediction_failed\"}")
+            }
         };
         // Terminal delivery is bounded as well; EOF without done is an incomplete stream.
         let _ = tx.try_send(event);
     });
     tokio::spawn(async move {
-        if job.await.is_err() { recovery.permits.close(); }
+        if job.await.is_err() {
+            log("error", "worker_panicked", json!({"mode": "stream", "request_id": &*panic_id.0}));
+            recovery.permits.close();
+        }
     });
     let stream = futures_util::stream::unfold(receiver,|mut receiver| async move {
         receiver.rx.recv().await.map(|event| (Ok::<_,Infallible>(event),receiver))
@@ -371,6 +518,9 @@ async fn main() -> Result<()> {
     }
     if !(1024..=64 * 1024 * 1024).contains(&args.max_body_bytes) {
         bail!("max-body-bytes must be 1024..=67108864");
+    }
+    if args.shutdown_delay_ms > 120_000 {
+        bail!("shutdown-delay-ms must be 0..=120000");
     }
     let api_key = std::env::var("IPXML_API_KEY").context("Set IPXML_API_KEY to a deployment-specific bearer secret")?;
     if api_key.len() < 32 || !api_key.bytes().all(|b| b.is_ascii_graphic()) {
@@ -398,7 +548,7 @@ async fn main() -> Result<()> {
             (None, Some(manifest)) => load_project(manifest, args.artifact_root.as_deref())?,
             _ => bail!("Specify one bundle, manifest or recipe"),
         };
-        let mut first = PipelineRunner::from_entries(&definition.models, Some(args.threads))?;
+        let first = PipelineRunner::from_entries(&definition.models, Some(args.threads))?;
         first.complete_manifest(&mut definition.app)?;
         let signatures = first.signatures();
         let mut pool = vec![Worker::Legacy(first)];
@@ -426,13 +576,19 @@ async fn main() -> Result<()> {
         batch_bytes:Arc::new(Semaphore::new(64*1024*1024)),
         continuous:decoder.is_some(),
         artifact_fingerprint,
+        draining:AtomicBool::new(false),
+        access_log:args.access_log,
+        metrics:metrics::Metrics::default(),
     });
     if let Some(decoder)=decoder{
         let (tx,rx)=tokio::sync::mpsc::channel(args.continuous_batch_size*2);
         *state.batch.lock().map_err(|_|anyhow::anyhow!("Continuous init failed"))?=Some(tx);
         let state2=state.clone();let size=args.continuous_batch_size;let wait=args.batch_wait_ms;let limit=args.continuous_state_bytes;
         let job=tokio::task::spawn_blocking(move||continuous_loop(decoder,rx,size,wait,limit));
-        tokio::spawn(async move{let _=job.await;state2.permits.close();});
+        tokio::spawn(async move{
+            if job.await.is_err(){log("error","worker_panicked",json!({"mode":"continuous"}));}
+            state2.permits.close();
+        });
     }else if args.batch_size>1 {
         let (tx,rx)=tokio::sync::mpsc::channel(args.batch_size*2);
         *state.batch.lock().map_err(|_|anyhow::anyhow!("Batch init failed"))?=Some(tx);
@@ -441,15 +597,52 @@ async fn main() -> Result<()> {
     let router = Router::new()
         .route("/health/live", get(live))
         .route("/health/ready", get(ready))
+        .route("/metrics", get(metrics_text))
         .route("/v1/metadata", get(metadata))
         .route("/v1/predict", post(predict))
         .route("/v1/stream", post(stream_recipe))
         .layer(DefaultBodyLimit::max(args.max_body_bytes))
-        .with_state(state);
+        .layer(middleware::from_fn_with_state(state.clone(), observe))
+        .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
-    eprintln!("IPXml deployment ready on {} in {:.1} ms", listener.local_addr()?, started.elapsed().as_secs_f64() * 1000.0);
-    axum::serve(listener, router).await?;
+    let addr = listener.local_addr()?;
+    log("info", "ready", json!({"bind": addr.to_string(), "workers": args.workers, "threads": args.threads, "startup_ms": started.elapsed().as_secs_f64() * 1000.0}));
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown_signal(state.clone(), Duration::from_millis(args.shutdown_delay_ms)))
+        .await?;
+    // Closing the batch queue lets the batching and continuous loops finish
+    // their current work and exit, so the runtime can shut down.
+    if let Ok(mut batch) = state.batch.lock() { batch.take(); }
+    log("info", "stopped", json!({"uptime_seconds": state.started.elapsed().as_secs_f64()}));
     Ok(())
+}
+
+/// Resolves when SIGTERM or SIGINT arrives. Readiness flips to 503 at once;
+/// the listener keeps serving for `delay` so endpoint removal can propagate,
+/// then axum stops accepting and waits for in-flight requests to finish.
+async fn shutdown_signal(state: Arc<Deployment>, delay: Duration) {
+    let interrupt = async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            log("warn", "signal_handler_unavailable", json!({"signal": "SIGINT", "error": err.to_string()}));
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => { signal.recv().await; }
+            Err(err) => {
+                log("warn", "signal_handler_unavailable", json!({"signal": "SIGTERM", "error": err.to_string()}));
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! { _ = interrupt => {}, _ = terminate => {} }
+    state.draining.store(true, Ordering::Relaxed);
+    log("info", "draining", json!({"delay_ms": delay.as_millis() as u64, "in_flight": state.metrics.in_flight.load(Ordering::Relaxed)}));
+    tokio::time::sleep(delay).await;
 }
 
 #[cfg(test)]
@@ -463,5 +656,19 @@ mod tests {
         assert!(!authorized(&headers, "secret"));
         headers.insert("authorization", "Bearer secret".parse().unwrap());
         assert!(authorized(&headers, "secret"));
+    }
+
+    #[test]
+    fn request_ids_are_propagated_only_when_safe() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-request-id", "gw-123_abc.def:9".parse().unwrap());
+        assert_eq!(&*request_id(&headers).0, "gw-123_abc.def:9");
+        headers.insert("x-request-id", "has space\"quote".parse().unwrap());
+        let minted = request_id(&headers);
+        assert_eq!(minted.0.len(), 32);
+        assert!(minted.0.bytes().all(|b| b.is_ascii_hexdigit()));
+        headers.insert("x-request-id", "a".repeat(129).parse().unwrap());
+        assert_eq!(request_id(&headers).0.len(), 32);
+        assert_ne!(request_id(&HeaderMap::new()).0, request_id(&HeaderMap::new()).0);
     }
 }

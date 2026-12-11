@@ -38,8 +38,10 @@ Default address: http://127.0.0.1:8080. Use --bind to explicitly set a private c
 | --- | --- | --- |
 | GET | /health/live | None |
 | GET | /health/ready | None |
+| GET | /metrics | Bearer |
 | GET | /v1/metadata | Bearer |
 | POST | /v1/predict | Bearer |
+| POST | /v1/stream | Bearer (typed recipes) |
 
 Use actual graph input names (or manifest input IDs). A request body is a JSON object with one field per input. For a float32 input named features:
 
@@ -51,9 +53,25 @@ Numeric scalar/vector inputs, explicit tensor shapes (including dynamic dimensio
 
 Responses include outputs and measured preprocessing, inference, extraction and postprocessing times. Timing excludes response transmission and is not a performance guarantee.
 
+Errors use the shape `{"error":{"code":"...","message":"..."}}`. A body that is not JSON, an application-manifest request with missing, unknown or mis-shaped inputs, and a request rejected by the batching shape check return 400 with code `invalid_input` and a message describing what is wrong. Other failures, including typed-recipe input validation inside the runner, return 422 with a generic message; the detailed cause is written to the server log under the request id.
+
+`/v1/stream` returns HTTP 200 as soon as the stream starts. A failure after that point arrives as an SSE `error` event, and a stream that ends without a `done` event is incomplete. The server log records such a failure as `prediction_failed` with `status` 422, which is the failure class rather than the HTTP status sent.
+
+## Operations
+
+**Request ids.** Every response carries an `x-request-id` header. A caller-supplied `x-request-id` of up to 128 characters from `[A-Za-z0-9-_.:]` is reused, so a gateway trace id flows through; otherwise the server generates one. Log lines for a failed request include the same id.
+
+**Logs.** The server writes JSON lines to stderr: startup (`ready`), every failed prediction (`prediction_failed`, with status, request id and error chain), worker panics (`worker_panicked`), `draining` and `stopped`. Pass `--access-log` to also log one line per request with route, status and latency.
+
+**Health.** The listener binds only after every worker has loaded, so probes get connection refused while the server starts; use a startup probe with a generous failure threshold for large models. `/health/ready` returns 503 while draining after a shutdown signal, and after an unrecoverable worker failure. `/health/live` returns 503 only after an unrecoverable worker failure (for example a panicked inference worker), so a liveness probe restarts the process instead of leaving a replica permanently unready.
+
+**Graceful shutdown.** On SIGTERM or SIGINT the server marks itself not ready, keeps serving for `--shutdown-delay-ms` (default 0, at most 120000) so the orchestrator can stop routing to it, then stops accepting connections and waits for in-flight requests to finish before exiting with status 0. There is no forced deadline inside the process: a stuck native inference call keeps the process alive until the orchestrator's grace period ends and it sends SIGKILL. On Kubernetes set a delay of a few seconds and a `terminationGracePeriodSeconds` larger than the delay plus your longest request. The server handles signals itself, so it can run directly as PID 1 in a container.
+
+**Metrics.** `/metrics` serves Prometheus text format and requires the same bearer token (`authorization.credentials_file` in a Prometheus scrape config). It exposes `ipxml_requests_total{route,status}`, the `ipxml_request_duration_seconds{route}` histogram for `/v1/predict` and `/v1/stream` (time to response headers), `ipxml_requests_in_flight` (until response headers), `ipxml_streams_active` (open stream bodies), `ipxml_workers`, `ipxml_workers_available`, `ipxml_ready`, `ipxml_draining` and `ipxml_uptime_seconds`. Unknown paths are counted under `route="other"`. `ipxml_workers_available` reports 0 after an unrecoverable worker failure. In continuous batching mode the decoder runs on a dedicated thread outside the worker pool, so `ipxml_workers_available` does not reflect decoder load there; use the request rate and latency series instead.
+
 ## Capacity and scaling
 
-Set --workers to the number of independent warm pipelines and --threads to intra-operation threads per session. Each worker can hold a separate model copy: choose worker count from measured RAM and throughput. Requests unable to obtain a worker immediately return HTTP 503 with Retry-After rather than building an unbounded inference queue. Request bodies and tensor sizes are bounded. The host must also enforce ingress limits, total memory, CPU, timeouts and network access.
+Set --workers to the number of independent warm pipelines and --threads to intra-operation threads per session. Each worker can hold a separate model copy: choose worker count from measured RAM and throughput. Requests unable to obtain a worker immediately return HTTP 503 with Retry-After rather than building an unbounded inference queue. With `--batch-size` above 1, each formed batch runs on its own worker, so up to `--workers` batches execute concurrently while the next batch fills; the batch queue is bounded and returns 503 when full. Request bodies and tensor sizes are bounded. The host must also enforce ingress limits, total memory, CPU, timeouts and network access.
 
 Build a deployment image or mount a trusted bundle into a generic runner image. Start replicas on demand, route only after readiness succeeds, and scale or terminate replicas through your orchestrator. IPXml does not itself provision infrastructure or autoscale.
 
