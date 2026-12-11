@@ -1,7 +1,10 @@
 name: Headless CPU distribution
+concurrency:
+  group: headless-${{ github.sha }}-${{ github.event_name }}
+  cancel-in-progress: false
 on:
   pull_request:
-    paths: ['.github/workflows/headless-release.yml','deploy/headless-release.sh','crates/**','Cargo.lock','plugins/repy/**']
+    paths: ['.github/workflows/headless-release.yml','deploy/headless-release.sh','crates/**','Cargo.lock','plugins/repy/**','examples/recipes/**','scripts/smoke-recipe-server.py']
   push:
     branches: [main]
     paths: ['.github/workflows/headless-release.yml','deploy/headless-release.sh']
@@ -52,4 +55,9 @@ jobs:
         run: |
           set -euo pipefail
           tag="headless-$GITHUB_SHA"
+          # Publish once; never overwrite a released source-versioned binary.
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release already exists; inspect its assets before retrying." >&2
+            exit 1
+          fi
           gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "Headless CPU runtime $GITHUB_SHA" --notes "Linux x86-64 Debian trixie compatible runtime and offline REPY compiler wheelhouse." --prerelease

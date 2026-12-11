@@ -111,9 +111,9 @@ The example Kubernetes NetworkPolicy permits ingress from pods labeled `app: ipx
 ## Precompiled CPU distribution
 
 The headless distribution workflow builds a Linux x86-64 Debian trixie
-compatible archive with the native server, recipe CLI, ONNX runtime libraries
+compatible archive (not Debian Bookworm; requires system libssl3t64, libstdc++6 and ca-certificates) with the native server, recipe CLI, ONNX runtime libraries
 and an offline REPY compiler wheelhouse. It smoke-tests the packaged binaries
 and compiler before publication. Release publication runs on main when the packaging workflow changes,
 or through an explicit main-branch workflow dispatch; releases are named after the source commit. Verify the
 archive digest against a trusted release record before installation. The
-archive contains no infrastructure-specific credentials or provisioning code.
+archive contains no infrastructure-specific credentials or provisioning code. The bundled launchers resolve native libraries relative to their installation directory. REPY wheels target CPython 3.13 on Linux x86-64.
